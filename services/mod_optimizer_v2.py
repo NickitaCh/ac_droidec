@@ -18,6 +18,7 @@ import stat_engine
 from services import mod_optimizer as legacy
 from services import mod_farm as mod_recommendations
 
+SET_REQUIREMENTS = ('ModSet', 'ModSetAny', 'ModSetOnly')
 SLOTS = ('square', 'arrow', 'diamond', 'triangle', 'circle', 'cross')
 SLOT_LABELS = ('Квадрат', 'Стрела', 'Ромб', 'Треугольник', 'Круг', 'Крест')
 BUILD_LIMIT = 96
@@ -53,16 +54,14 @@ def _ids(raw):
     return {int(v) for v in str(raw or '').split(',') if v.strip().isdigit()}
 
 
-def _scheme(rows, mods):
+def _scheme(rows, counts, primaries):
     """Same auto-detection as /статы: set matches, primary matches, scheme 1."""
-    counts = Counter(m['set_id'] for m in mods)
-    primaries = {SLOTS[m['slot_id'] - 1]: m['primary']['unit_stat_id'] for m in mods}
     scores = {1: [0, 0], 2: [0, 0]}
     for r in rows:
         scheme = r[14] if len(r) > 14 else None
         if scheme not in scores:
             continue
-        if r[3] in ('ModSet', 'ModSetAny', 'ModSetOnly'):
+        if r[3] in SET_REQUIREMENTS:
             scores[scheme][0] += bool(_mod_value(r, counts, primaries)[0])
         elif r[3] == 'ModPrimary':
             scores[scheme][1] += bool(_mod_value(r, counts, primaries)[0])
@@ -78,12 +77,14 @@ def evaluation_unit(unit, rows_by_plate, mods, relic_mode):
     if relic_mode == 'current':
         return unit
     target = stat_engine.get_current_relic_level(unit)
+    counts = Counter(m['set_id'] for m in mods)
+    primaries = {SLOTS[m['slot_id'] - 1]: m['primary']['unit_stat_id'] for m in mods}
     for rows in rows_by_plate.values():
         leaves = defaultdict(list)
         for row in rows:
             leaves[row[1]].append(row)
         for group in leaves.values():
-            scheme = _scheme(group, mods)
+            scheme = _scheme(group, counts, primaries)
             for row in group:
                 if (row[3] == 'Relic' and row[6] == 'required' and row[4] in ('>=', '=')
                         and not (len(row) > 14 and row[14] and row[14] != scheme)):
@@ -124,7 +125,7 @@ def evaluate(rows_by_plate, unit, mods, stats, peers, omicron_tiers=None):
         leaves = defaultdict(list)
         for row in rows:
             leaves[row[1]].append(row)
-        active = {leaf: _scheme(group, mods) for leaf, group in leaves.items()}
+        active = {leaf: _scheme(group, counts, primaries) for leaf, group in leaves.items()}
         plate_ok[plate] = True
         for row_index, row in enumerate(rows):
             if len(row) > 14 and row[14] and row[14] != active[row[1]]:
@@ -133,7 +134,7 @@ def evaluate(rows_by_plate, unit, mods, stats, peers, omicron_tiers=None):
             other = row[13] if len(row) > 13 else None
             current = None
             label, target_text = name, None
-            if name in ('ModPrimary', 'ModSet', 'ModSetAny', 'ModSetOnly'):
+            if name == 'ModPrimary' or name in SET_REQUIREMENTS:
                 ok, current, target_text = _mod_value(row, counts, primaries)
                 label = SLOT_LABELS[SLOTS.index(row[12])] if name == 'ModPrimary' else 'Сеты'
             else:
@@ -174,29 +175,34 @@ def _rank(c):
             c['optional_matched'], -c['moves'])
 
 
-def complete_sets(counts):
-    return Counter({sid: counts[sid] // size for sid, size in stat_engine.MOD_SET_PIECE_COUNT.items()})
+def plate_set_groups(rows):
+    groups = []
+    for plate_rows in rows.values():
+        leaves = defaultdict(list)
+        for row in plate_rows:
+            leaves[row[1]].append(row)
+        for group in leaves.values():
+            set_rows = [r for r in group if r[3] in SET_REQUIREMENTS]
+            if set_rows:
+                groups.append((group, set_rows))
+    return groups
 
 
-def build_preserves_sets(counts, active):
-    completed = complete_sets(counts)
-    return completed >= active and sum(completed[sid] * size
-                                       for sid, size in stat_engine.MOD_SET_PIECE_COUNT.items()) == 6
+def matches_plate_sets(groups, counts, primaries=None):
+    """With no primaries yet, allow any scheme for initial set-pattern search."""
+    for group, set_rows in groups:
+        schemes = (1, 2) if primaries is None else (_scheme(group, counts, primaries),)
+        if not any(all(_mod_value(r, counts, {})[0] for r in set_rows
+                       if len(r) <= 14 or not r[14] or r[14] == scheme) for scheme in schemes):
+            return False
+    return True
 
 
-def donor_set_limits(equipped, targets):
-    limits = []
-    for base, worn in equipped.items():
-        if base in targets:
-            continue
-        by_set = defaultdict(set)
-        for mod in worn:
-            by_set[mod['set_id']].add(mod['id'])
-        for sid, ids in by_set.items():
-            size = stat_engine.MOD_SET_PIECE_COUNT[sid]
-            if len(ids) >= size:
-                limits.append((ids, len(ids) % size))
-    return limits
+def build_matches_plate_sets(groups, mods):
+    counts = Counter(m['set_id'] for m in mods)
+    primaries = {SLOTS[m['slot_id'] - 1]: m['primary']['unit_stat_id'] for m in mods}
+    return (len(mods) == 6 and all(n % stat_engine.MOD_SET_PIECE_COUNT[s] == 0 for s, n in counts.items())
+            and matches_plate_sets(groups, counts, primaries))
 
 
 def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicron_tiers=None,
@@ -211,7 +217,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
     cache = {}
     fixed = {m['slot_id']: m for m in current if m.get('locked')}
     current_ids = {m['id'] for m in current}
-    active_sets = complete_sets(Counter(m['set_id'] for m in current)) if preserve_sets else None
+    set_groups = plate_set_groups(rows) if preserve_sets else []
 
     def candidate(mods):
         mods = sorted(mods, key=lambda m: m['slot_id'])
@@ -222,6 +228,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
             check = evaluate(rows, modeled, mods, final, peers, omicron_tiers)
             cache[key] = {**check, 'mods': mods, 'mod_ids': frozenset(key), 'final_stats': final,
                           'evaluation_unit': modeled,
+                          'sets_match': not set_groups or build_matches_plate_sets(set_groups, mods),
                           'moves': sum(m['id'] not in current_ids for m in mods), 'baseline': set(key) == current_ids}
         return cache[key]
 
@@ -261,7 +268,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
     if slow_candidate and 'Speed' in naked:
         modes.insert(0, {'Speed': -1})
     modes += [{n: w * rng.uniform(.2, 2.5) for n, w in weights.items()} for _ in range(16 if deep_search else 8)]
-    seeds = [current] if len(current) == 6 else []
+    seeds = []
     preferred_primaries = defaultdict(set)
     for group in rows.values():
         for r in group:
@@ -270,7 +277,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
 
     # Enumerate every set placement, not just the first best permutation.
     permutations = sorted({p for shape in legacy._target_multisets()
-                           if not preserve_sets or build_preserves_sets(Counter(shape), active_sets)
+                           if matches_plate_sets(set_groups, Counter(shape))
                            for p in itertools.permutations(shape)})
     for mode in modes:
         def score(m):
@@ -282,10 +289,11 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
         for perm in permutations:
             choices = [buckets[s, sid] for s, sid in enumerate(perm, 1)]
             if all(choices):
-                shapes.append((sum(score(c[0]) for c in choices), choices))
+                best_for_shape = [c[0] for c in choices]
+                if not set_groups or build_matches_plate_sets(set_groups, best_for_shape):
+                    shapes.append((sum(map(score, best_for_shape)), best_for_shape))
         shapes.sort(key=lambda x: -x[0])
-        for _, choices in shapes[:18]:
-            seeds.append([c[0] for c in choices])
+        seeds.extend(mods for _, mods in shapes[:18])
         if not preserve_sets:
             for k in range(6):
                 seeds.append([ranked[s][min(k, len(ranked[s]) - 1)] for s in range(1, 7)])
@@ -294,7 +302,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
     for mods in seeds:
         candidate(mods)
     # Exact, threshold-aware multi-stat search around several distinct seeds.
-    frontier = sorted(cache.values(), key=_rank, reverse=True)[:24 if deep_search else 12]
+    frontier = sorted(cache.values(), key=lambda c: (c['sets_match'], _rank(c)), reverse=True)[:24 if deep_search else 12]
     for seed in frontier:
         best = seed
         for _ in range(3):
@@ -314,7 +322,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
                         groups.add(group)
                 for m in selected:
                     mods = [m if x['slot_id'] == s else x for x in best['mods']]
-                    if preserve_sets and not build_preserves_sets(Counter(x['set_id'] for x in mods), active_sets):
+                    if preserve_sets and not build_matches_plate_sets(set_groups, mods):
                         continue
                     trial = candidate(mods)
                     if _rank(trial) > _rank(best):
@@ -325,7 +333,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
                 break
         if time.monotonic() - start > seconds:
             break
-    ordered = sorted(cache.values(), key=_rank, reverse=True)
+    ordered = sorted(cache.values(), key=lambda c: (c['sets_match'], _rank(c)), reverse=True)
     # Reserve diversity: a purely top-N cut makes all builds share rare mods.
     kept = [baseline]
     if slow_candidate and 'Speed' in naked:
@@ -346,7 +354,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
 
 
 def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, seconds=45, *,
-          character_priority=False, donor_limits=()):
+          character_priority=False):
     """Global allocation with cross-character constraints and strict priorities."""
     prob = pulp.LpProblem('mod_optimizer_v2', pulp.LpMaximize)
     y = {(b, i): pulp.LpVariable(f'b_{n}_{i}', cat='Binary')
@@ -359,10 +367,6 @@ def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, second
                 usage[mid].append(y[b, i])
     for vs in usage.values():
         prob += pulp.lpSum(vs) <= 1
-    for ids, allowance in donor_limits:
-        available = ids & usage.keys()
-        if len(available) > allowance:
-            prob += pulp.lpSum(v for mid in sorted(available) for v in usage[mid]) <= allowance
 
     # Cross-character comparisons use selected stat expressions and bounded gates.
     row_ok, required_terms, optional_terms = {}, [], []
@@ -454,6 +458,10 @@ def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, second
         ranked_passes = pulp.lpSum(char_vars[b] * (len(rows_by_char) - index)
                                   for index, b in enumerate(rows_by_char) if b in char_vars)
         objectives.insert(2, (ranked_passes, True))
+    sets_matched = pulp.lpSum(y[b, i] for b, cs in candidates.items()
+                              if any(not c.get('sets_match', True) for c in cs)
+                              for i, c in enumerate(cs) if c.get('sets_match', True))
+    objectives.insert(0, (sets_matched, True))
     chosen = {b: next(c for c in cs if c['baseline']) for b, cs in candidates.items()}
     started, optimal = time.monotonic(), True
     for phase, (expression, maximize) in enumerate(objectives):
@@ -472,18 +480,15 @@ def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, second
             if any(v is None or abs(v - round(v)) > 1e-5 for v in values) or sum(round(v) for v in values) != 1:
                 return chosen, False
             incumbent[b] = cs[next(i for i, v in enumerate(values) if v > .5)]
-        taken = {mid for c in incumbent.values() for mid in c['mod_ids']}
-        if any(len(ids & taken) > allowance for ids, allowance in donor_limits):
-            return chosen, False
         chosen = incumbent
         proven = prob.status == pulp.LpStatusOptimal and prob.sol_status == pulp.LpSolutionOptimal
         if not proven:
             optimal = False
             break
         value = pulp.value(expression)
-        if phase < 4:
+        if maximize:
             prob += expression == round(value)
-        elif not maximize:
+        else:
             prob += expression <= value + 1e-7
     mids = [mid for c in chosen.values() for mid in c['mod_ids']]
     if len(mids) != len(set(mids)):
@@ -586,10 +591,7 @@ def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), reli
     before = {b: final_stats(calc, u, equipped[b]) for b, u in units.items()}
     modeled_before = {**before, **{b: final_stats(calc, evaluation_unit(units[b], group, equipped[b], relic_mode), equipped[b])
                                   for b, group in rows.items() if b in units}}
-    donor_limits = donor_set_limits(equipped, rows.keys() & units.keys()) if preserve_sets else []
-    protected = {mid for ids, allowance in donor_limits if allowance == 0 for mid in ids}
-    donor_limits = [(ids, allowance) for ids, allowance in donor_limits if allowance]
-    pool = [m for m in mods if m.get('equipped_to') not in locked and m['id'] not in protected]
+    pool = [m for m in mods if m.get('equipped_to') not in locked]
     candidates = {b: search(calc, b, units[b], group, pool, equipped[b], modeled_before, b in locked, tiers,
                             seconds=search_seconds, relic_mode=relic_mode, slow_candidate=b in slower_units,
                             deep_search=deep_search, preserve_sets=preserve_sets)
@@ -597,17 +599,16 @@ def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), reli
 
     def allocate():
         return solve(candidates, members, rows, units, before, tiers, seconds=solve_seconds,
-                     character_priority=character_priority, donor_limits=donor_limits)
+                     character_priority=character_priority)
 
     chosen, optimal = allocate() if candidates else ({}, True)
     first_choice = chosen
     # Contention repair: search again with other selected builds reserved.
     for b in candidates:
-        if b in locked or chosen[b]['full_pass']:
+        if b in locked or (chosen[b]['full_pass'] and chosen[b]['sets_match']):
             continue
         reserved = {mid for key, c in chosen.items() if key != b for mid in c['mod_ids']}
-        unavailable = reserved | {mid for ids, allowance in donor_limits if len(ids & reserved) >= allowance for mid in ids}
-        extra = search(calc, b, units[b], rows[b], [m for m in pool if m['id'] not in unavailable], equipped[b],
+        extra = search(calc, b, units[b], rows[b], [m for m in pool if m['id'] not in reserved], equipped[b],
                        {**modeled_before, **{key: c['final_stats'] for key, c in chosen.items()}},
                        omicron_tiers=tiers, seconds=repair_seconds, relic_mode=relic_mode,
                        slow_candidate=b in slower_units, deep_search=deep_search, preserve_sets=preserve_sets)
@@ -630,7 +631,7 @@ def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), reli
             completed -= {p for p in group if b not in checks or not checks[b]['plate_ok'].get(p)}
         priority_score = sum((len(rows) - index) for index, base in enumerate(rows)
                              if base in checks and checks[base]['full_pass']) if character_priority else 0
-        score = (len(completed), sum(c['full_pass'] for c in checks.values()), priority_score,
+        score = (sum(c['sets_match'] for c in allocation.values()), len(completed), sum(c['full_pass'] for c in checks.values()), priority_score,
                  sum(c['required_matched'] for c in checks.values()),
                  sum(c['optional_matched'] for c in checks.values()),
                  -sum(c['deficit'] for c in checks.values()), -sum(c['moves'] for c in allocation.values()))
@@ -643,7 +644,8 @@ def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), reli
     if best:
         optimal = False
     results, passed, donors = render_allocation(calc, members, rows, units, tiers, mods, names,
-                                                chosen, locked=locked, before=before, after=after)
+                                                chosen, locked=locked, before=before, after=after,
+                                                preserve_sets=preserve_sets)
     farm = mod_recommendations.farm_context(calc, rows, units, tiers, mods, chosen, locked, relic_mode)
     for result in results:
         if result['owned']:
@@ -651,7 +653,8 @@ def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), reli
     return results, passed, optimal, donors
 
 
-def render_allocation(calc, members, rows, units, tiers, mods, names, chosen, *, locked=(), before=None, after=None):
+def render_allocation(calc, members, rows, units, tiers, mods, names, chosen, *,
+                      locked=(), before=None, after=None, preserve_sets=False):
     """Exact assessment of a concrete allocation; no search or solver calls."""
     equipped = defaultdict(list)
     for mod in mods:
@@ -686,11 +689,19 @@ def render_allocation(calc, members, rows, units, tiers, mods, names, chosen, *,
             r['before'] = old_rows.get((r['plate'], r['label'], r['target_text']), {}).get('current')
             r['now'] = actual_rows[(r['plate'], r['row_index'])]['current']
             r['now_ok'] = actual_rows[(r['plate'], r['row_index'])]['ok']
-        passed -= {p for p, ok in check['plate_ok'].items() if not ok}
+            if preserve_sets and r['stat_name'] in SET_REQUIREMENTS:
+                r['priority'] = 'required'
+        unmatched = {p for p, plate_rows in group.items()
+                     if preserve_sets and (set_groups := plate_set_groups({p: plate_rows}))
+                     and not build_matches_plate_sets(set_groups, c['mods'])}
+        passed -= unmatched | {p for p, ok in check['plate_ok'].items() if not ok}
+        reason = 'Персонаж заблокирован.' if b in locked else None
+        if unmatched and not reason:
+            reason = 'Подходящие сеты из плейта не найдены. Текущие модули сохранены.'
         results.append({'base_id': b, 'char_name': names.get(b) or b, 'owned': True,
-                        'plate': ', '.join(group), 'plates': list(group), 'locked': b in locked, 'ok': check['full_pass'],
+                        'plate': ', '.join(group), 'plates': list(group), 'locked': b in locked, 'ok': check['full_pass'] and not unmatched,
                         'passed': [r for r in check['rows'] if r['ok']], 'failed': [r for r in check['rows'] if not r['ok']],
-                        'used_mods': c['mods'], 'reason': 'Персонаж заблокирован.' if b in locked else None,
+                        'used_mods': c['mods'], 'reason': reason,
                         'current_relic': stat_engine.get_current_relic_level(units[b]),
                         'target_relic': stat_engine.get_current_relic_level(c['evaluation_unit']),
                         'projected': c['evaluation_unit'] is not units[b],

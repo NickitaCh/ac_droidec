@@ -1,5 +1,5 @@
 """Shared Python calculation in a browser worker; server validates allocations only."""
-from collections import Counter, defaultdict
+from collections import defaultdict
 import inspect
 import json
 from pathlib import Path
@@ -29,10 +29,10 @@ def python_source():
     for name in ("_to_equipped_stat_mod", "_target_multisets", "_compare"):
         lines.append(inspect.getsource(getattr(legacy, name)))
     lines.append("legacy = SimpleNamespace(_to_equipped_stat_mod=_to_equipped_stat_mod, _target_multisets=_target_multisets, _compare=_compare)")
-    for name in ("SLOTS", "SLOT_LABELS", "BUILD_LIMIT", "SEARCH_SECONDS"):
+    for name in ("SET_REQUIREMENTS", "SLOTS", "SLOT_LABELS", "BUILD_LIMIT", "SEARCH_SECONDS"):
         lines.append(name + " = " + repr(getattr(engine, name)))
     for name in ("final_stats", "validate_inventory", "_ids", "_scheme", "evaluation_unit", "_mod_value",
-                 "evaluate", "_rank", "complete_sets", "build_preserves_sets", "donor_set_limits",
+                 "evaluate", "_rank", "plate_set_groups", "matches_plate_sets", "build_matches_plate_sets",
                  "search", "solve", "calculate", "render_allocation"):
         lines.append(inspect.getsource(getattr(engine, name)))
     lines.append("optimizer = SimpleNamespace(SLOTS=SLOTS, SLOT_LABELS=SLOT_LABELS, _ids=_ids, "
@@ -71,10 +71,9 @@ def assess(calc, prepared, allocation, proposals=None):
         if len({m["slot_id"] for m in selected}) != len(selected):
             raise ValueError("В одном слоте выбраны два модуля.")
         old_ids = {m["id"] for m in worn[base]}
-        if preserve_sets and set(ids) != old_ids:
-            active = engine.complete_sets(Counter(m["set_id"] for m in worn[base]))
-            if not engine.build_preserves_sets(Counter(m["set_id"] for m in selected), active):
-                raise ValueError("Подбор нарушает сохранение сетов персонажа.")
+        if (preserve_sets and set(ids) != old_ids
+                and not engine.build_matches_plate_sets(engine.plate_set_groups(rows[base]), selected)):
+            raise ValueError("Подбор не соответствует сетам из плейта.")
         if base in locked and set(ids) != old_ids:
             raise ValueError("Изменены модули заблокированного персонажа.")
         if any((m.get("equipped_to") in locked or m.get("locked")) and m.get("equipped_to") != base for m in selected):
@@ -89,11 +88,8 @@ def assess(calc, prepared, allocation, proposals=None):
         modeled = engine.evaluation_unit(units[base], rows[base], selected, prepared["relic_mode"])
         chosen[base] = {"mods": selected, "mod_ids": frozenset(ids), "evaluation_unit": modeled,
                         "final_stats": engine.final_stats(calc, modeled, selected)}
-    if preserve_sets and any(len(ids & used) > allowance
-                             for ids, allowance in engine.donor_set_limits(worn, chosen)):
-        raise ValueError("Подбор нарушает сохранение сетов донора.")
     results, passed, donors = engine.render_allocation(calc, members, rows, units, tiers, mods, prepared["names"],
-                                                      chosen, locked=locked)
+                                                      chosen, locked=locked, preserve_sets=preserve_sets)
     if proposals is not None:
         context = mod_recommendations.farm_context(calc, rows, units, tiers, mods, chosen, locked, prepared['relic_mode'])
         checked = mod_recommendations.verify(context, proposals)

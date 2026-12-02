@@ -101,7 +101,7 @@
     <p>Держите вкладку открытой до завершения подбора.</p>
     <button type="button" data-browser-cancel>Отменить подбор</button>
 </div>
-<script src="/static/mod_optimizer_browser.js?v=20261130feedback" defer></script>
+<script src="/static/mod_optimizer_browser.js?v=20261202platesets" defer></script>
 {% elif plan and plan.state == 'applying' %}
 <section class="panel mo-transfer" aria-labelledby="mo-transfer-heading">
     <h2 id="mo-transfer-heading">Установка модулей{% if preset_name %} · {{ preset_name }}{% endif %}</h2>
@@ -266,8 +266,8 @@
         </details>
         <p class="muted">Модули с незаблокированных доноров можно снимать. Все затронутые персонажи и ухудшения показаны в результате.</p>
         <input type="hidden" name="preserve_sets" value="0">
-        <label class="checkbox"><input type="checkbox" name="preserve_sets" value="1" {% if preserve_sets|default(true) %}checked{% endif %} aria-describedby="mo-preserve-sets-help">Сохранять сеты</label>
-        <p class="muted" id="mo-preserve-sets-help">Сохраняет активные сеты у участников подбора и доноров. Выключите, чтобы разрешить разбирать сеты ради целей подбора.</p>
+        <label class="checkbox"><input type="checkbox" name="preserve_sets" value="1" {% if preserve_sets|default(true) %}checked{% endif %} aria-describedby="mo-preserve-sets-help">Подбирать сеты из плейта</label>
+        <p class="muted" id="mo-preserve-sets-help">При подборе учитываются все цели по сетам из плейта, включая необязательные.</p>
         <label class="checkbox"><input type="checkbox" name="deep_search" value="1" {% if deep_search %}checked{% endif %}>Углублённый подбор (дольше обычного)</label>
         <label class="checkbox"><input type="checkbox" name="dry_run" value="1" {% if dry_run|default(true) or not can_apply %}checked{% endif %} {% if not can_apply %}disabled{% endif %}>Dry run — без перестановки модулей в игре</label>
         {% if not can_apply %}<p class="muted">Игрокам доступен только просмотр результата. Применение в игре отключено.</p>{% endif %}
@@ -500,7 +500,7 @@
         <label for="mo-character-select">Персонаж · {{ results|length }}</label>
         <input id="mo-character-search" type="search" aria-label="Найти персонажа" placeholder="Найти персонажа" autocomplete="off">
         <div class="mo-picker-row"><button type="button" data-mo-prev aria-label="Предыдущий персонаж">‹</button>
-        <select id="mo-character-select">{% for r in results %}<option value="{{ loop.index0 }}" data-name="{{ r.char_name }}">{{ '❌' if r.failed|selectattr('priority', 'equalto', 'required')|list or not r.owned else '✅' }} {{ r.char_name }} · {{ r.plate|plate_label }}</option>{% endfor %}</select>
+        <select id="mo-character-select">{% for r in results %}<option value="{{ loop.index0 }}" data-name="{{ r.char_name }}">{{ '❌' if not r.ok else '✅' }} {{ r.char_name }} · {{ r.plate|plate_label }}</option>{% endfor %}</select>
         <button type="button" data-mo-next aria-label="Следующий персонаж">›</button></div>
     </div>{% if not loadouts_page %}<p data-mo-goals-changed hidden role="status">Цели изменены — нужен пересчёт.</p>
     <button form="mo-run" name="source" value="game" {% if not game_connected %}disabled{% endif %}>Пересчитать из игры</button>
@@ -520,7 +520,7 @@
 {% set required_passed = r.passed|selectattr('priority', 'equalto', 'required')|list|length %}
 {% set required_failed = r.failed|selectattr('priority', 'equalto', 'required')|list|length %}
 <div class="panel mo-character" data-mo-character="{{ loop.index0 }}">
-    <div class="mo-character-heading"><img src="/unit-img/{{ r.base_id }}" alt="" width="48" height="48" loading="lazy"><div><h3>{{ r.char_name }}{% if r.locked %} · 🔒{% endif %}</h3><span class="muted">{{ r.plate|plate_label }}</span></div><span class="badge {{ 'badge-ok' if not required_failed and r.owned else 'badge-warn' }}">Обязательные: {{ required_passed }} из {{ required_passed + required_failed }}</span></div>
+    <div class="mo-character-heading"><img src="/unit-img/{{ r.base_id }}" alt="" width="48" height="48" loading="lazy"><div><h3>{{ r.char_name }}{% if r.locked %} · 🔒{% endif %}</h3><span class="muted">{{ r.plate|plate_label }}</span></div><span class="badge {{ 'badge-ok' if r.ok else 'badge-warn' }}">Обязательные: {{ required_passed }} из {{ required_passed + required_failed }}</span></div>
     {% if r.reason %}<p>{{ r.reason }}</p>{% endif %}
     {% if r.owned %}
     <p>Текущая реликвия: R{{ r.current_relic }}.{% if r.projected %} Подбор на R{{ r.target_relic }}.{% endif %} Необязательные цели: {{ r.passed|length - required_passed }} из {{ r.passed|length + r.failed|length - required_passed - required_failed }}.</p>
