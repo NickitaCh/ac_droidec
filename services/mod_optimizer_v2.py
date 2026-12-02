@@ -174,7 +174,34 @@ def _rank(c):
             c['optional_matched'], -c['moves'])
 
 
-def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicron_tiers=None, seconds=SEARCH_SECONDS, relic_mode='current', slow_candidate=False, deep_search=False):
+def complete_sets(counts):
+    return Counter({sid: counts[sid] // size for sid, size in stat_engine.MOD_SET_PIECE_COUNT.items()})
+
+
+def build_preserves_sets(counts, active):
+    completed = complete_sets(counts)
+    return completed >= active and sum(completed[sid] * size
+                                       for sid, size in stat_engine.MOD_SET_PIECE_COUNT.items()) == 6
+
+
+def donor_set_limits(equipped, targets):
+    limits = []
+    for base, worn in equipped.items():
+        if base in targets:
+            continue
+        by_set = defaultdict(set)
+        for mod in worn:
+            by_set[mod['set_id']].add(mod['id'])
+        for sid, ids in by_set.items():
+            size = stat_engine.MOD_SET_PIECE_COUNT[sid]
+            if len(ids) >= size:
+                limits.append((ids, len(ids) % size))
+    return limits
+
+
+def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicron_tiers=None,
+           seconds=SEARCH_SECONDS, relic_mode='current', slow_candidate=False, deep_search=False,
+           preserve_sets=False):
     """Diverse seeds + exact coordinate descent, preserving resource alternatives.
 
     Mod contributions are ranked by one-mod StatCalc deltas, not by adding raw HP
@@ -184,6 +211,7 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
     cache = {}
     fixed = {m['slot_id']: m for m in current if m.get('locked')}
     current_ids = {m['id'] for m in current}
+    active_sets = complete_sets(Counter(m['set_id'] for m in current)) if preserve_sets else None
 
     def candidate(mods):
         mods = sorted(mods, key=lambda m: m['slot_id'])
@@ -241,7 +269,9 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
                 preferred_primaries[SLOTS.index(r[12]) + 1].update(_ids(r[11]) or {int(r[5])})
 
     # Enumerate every set placement, not just the first best permutation.
-    permutations = sorted({p for shape in legacy._target_multisets() for p in itertools.permutations(shape)})
+    permutations = sorted({p for shape in legacy._target_multisets()
+                           if not preserve_sets or build_preserves_sets(Counter(shape), active_sets)
+                           for p in itertools.permutations(shape)})
     for mode in modes:
         def score(m):
             return sum(deltas[m['id']].get(n, 0) * w for n, w in mode.items()) + (
@@ -256,10 +286,9 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
         shapes.sort(key=lambda x: -x[0])
         for _, choices in shapes[:18]:
             seeds.append([c[0] for c in choices])
-        # Broken sets are legitimate too; actual thresholds decide their merit.
-        seeds.append([ranked[s][0] for s in range(1, 7)])
-        for k in range(1, 6):
-            seeds.append([ranked[s][min(k, len(ranked[s]) - 1)] for s in range(1, 7)])
+        if not preserve_sets:
+            for k in range(6):
+                seeds.append([ranked[s][min(k, len(ranked[s]) - 1)] for s in range(1, 7)])
         if time.monotonic() - start > seconds:
             break
     for mods in seeds:
@@ -284,7 +313,10 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
                         selected.append(m)
                         groups.add(group)
                 for m in selected:
-                    trial = candidate([m if x['slot_id'] == s else x for x in best['mods']])
+                    mods = [m if x['slot_id'] == s else x for x in best['mods']]
+                    if preserve_sets and not build_preserves_sets(Counter(x['set_id'] for x in mods), active_sets):
+                        continue
+                    trial = candidate(mods)
                     if _rank(trial) > _rank(best):
                         best = trial
                 if time.monotonic() - start > seconds:
@@ -313,7 +345,8 @@ def search(calc, base_id, unit, rows, pool, current, peers, locked=False, omicro
     return kept
 
 
-def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, seconds=45, *, character_priority=False):
+def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, seconds=45, *,
+          character_priority=False, donor_limits=()):
     """Global allocation with cross-character constraints and strict priorities."""
     prob = pulp.LpProblem('mod_optimizer_v2', pulp.LpMaximize)
     y = {(b, i): pulp.LpVariable(f'b_{n}_{i}', cat='Binary')
@@ -326,6 +359,10 @@ def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, second
                 usage[mid].append(y[b, i])
     for vs in usage.values():
         prob += pulp.lpSum(vs) <= 1
+    for ids, allowance in donor_limits:
+        available = ids & usage.keys()
+        if len(available) > allowance:
+            prob += pulp.lpSum(v for mid in sorted(available) for v in usage[mid]) <= allowance
 
     # Cross-character comparisons use selected stat expressions and bounded gates.
     row_ok, required_terms, optional_terms = {}, [], []
@@ -435,6 +472,9 @@ def solve(candidates, members, rows_by_char, units, peers, omicron_tiers, second
             if any(v is None or abs(v - round(v)) > 1e-5 for v in values) or sum(round(v) for v in values) != 1:
                 return chosen, False
             incumbent[b] = cs[next(i for i, v in enumerate(values) if v > .5)]
+        taken = {mid for c in incumbent.values() for mid in c['mod_ids']}
+        if any(len(ids & taken) > allowance for ids, allowance in donor_limits):
+            return chosen, False
         chosen = incumbent
         proven = prob.status == pulp.LpStatusOptimal and prob.sol_status == pulp.LpSolutionOptimal
         if not proven:
@@ -527,7 +567,7 @@ async def prepare_inputs(comlink, plates, code, mods, guild_id, force_refresh=Fa
 
 
 def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), relic_mode='current',
-              turn_order=(), deep_search=False, character_priority=False):
+              turn_order=(), deep_search=False, character_priority=False, preserve_sets=True):
     equipped = defaultdict(list)
     for mod in mods:
         if mod.get('equipped_to'):
@@ -546,26 +586,35 @@ def calculate(calc, members, rows, units, tiers, mods, names, *, locked=(), reli
     before = {b: final_stats(calc, u, equipped[b]) for b, u in units.items()}
     modeled_before = {**before, **{b: final_stats(calc, evaluation_unit(units[b], group, equipped[b], relic_mode), equipped[b])
                                   for b, group in rows.items() if b in units}}
-    pool = [m for m in mods if m.get('equipped_to') not in locked]
+    donor_limits = donor_set_limits(equipped, rows.keys() & units.keys()) if preserve_sets else []
+    protected = {mid for ids, allowance in donor_limits if allowance == 0 for mid in ids}
+    donor_limits = [(ids, allowance) for ids, allowance in donor_limits if allowance]
+    pool = [m for m in mods if m.get('equipped_to') not in locked and m['id'] not in protected]
     candidates = {b: search(calc, b, units[b], group, pool, equipped[b], modeled_before, b in locked, tiers,
                             seconds=search_seconds, relic_mode=relic_mode, slow_candidate=b in slower_units,
-                            deep_search=deep_search)
+                            deep_search=deep_search, preserve_sets=preserve_sets)
                   for b, group in rows.items() if b in units}
-    chosen, optimal = solve(candidates, members, rows, units, before, tiers, seconds=solve_seconds, character_priority=character_priority) if candidates else ({}, True)
+
+    def allocate():
+        return solve(candidates, members, rows, units, before, tiers, seconds=solve_seconds,
+                     character_priority=character_priority, donor_limits=donor_limits)
+
+    chosen, optimal = allocate() if candidates else ({}, True)
     first_choice = chosen
     # Contention repair: search again with other selected builds reserved.
     for b in candidates:
         if b in locked or chosen[b]['full_pass']:
             continue
         reserved = {mid for key, c in chosen.items() if key != b for mid in c['mod_ids']}
-        extra = search(calc, b, units[b], rows[b], [m for m in pool if m['id'] not in reserved], equipped[b],
+        unavailable = reserved | {mid for ids, allowance in donor_limits if len(ids & reserved) >= allowance for mid in ids}
+        extra = search(calc, b, units[b], rows[b], [m for m in pool if m['id'] not in unavailable], equipped[b],
                        {**modeled_before, **{key: c['final_stats'] for key, c in chosen.items()}},
                        omicron_tiers=tiers, seconds=repair_seconds, relic_mode=relic_mode,
-                       slow_candidate=b in slower_units, deep_search=deep_search)
+                       slow_candidate=b in slower_units, deep_search=deep_search, preserve_sets=preserve_sets)
         known = {c['mod_ids'] for c in candidates[b]}
         candidates[b].extend(c for c in extra if c['mod_ids'] not in known)
     if candidates:
-        chosen, optimal = solve(candidates, members, rows, units, before, tiers, seconds=solve_seconds, character_priority=character_priority)
+        chosen, optimal = allocate()
     def assess(allocation):
         allocated = {mid: b for b, c in allocation.items() for mid in c['mod_ids']}
         after = {**before, **{b: c['final_stats'] for b, c in allocation.items()}}
@@ -665,7 +714,8 @@ def render_allocation(calc, members, rows, units, tiers, mods, names, chosen, *,
 
 
 async def optimize(comlink, calc, plates, code, mods, guild_id, locked=(), force_refresh=False, *,
-                   units_override=None, relic_mode='current', thresholds=None, turn_order=(), deep_search=False, project=None):
+                   units_override=None, relic_mode='current', thresholds=None, turn_order=(), deep_search=False,
+                   project=None, preserve_sets=True):
     members, rows, units, tiers = await prepare_inputs(
         comlink, plates, code, mods, guild_id, force_refresh, units_override=units_override,
         relic_mode=relic_mode, thresholds=thresholds, turn_order=turn_order, project=project)
@@ -673,6 +723,7 @@ async def optimize(comlink, calc, plates, code, mods, guild_id, locked=(), force
     def run():
         names = {base_id: database.get_game_unit_name(base_id) for base_id in rows.keys() | units.keys()}
         return calculate(calc, members, rows, units, tiers, mods, names, locked=locked,
-                         relic_mode=relic_mode, turn_order=turn_order, deep_search=deep_search, character_priority=project is not None)
+                         relic_mode=relic_mode, turn_order=turn_order, deep_search=deep_search,
+                         character_priority=project is not None, preserve_sets=preserve_sets)
 
     return await asyncio.to_thread(run)

@@ -213,6 +213,7 @@ def _base_context(user: dict, guild_id: int) -> dict:
         "game_available": bool(self_reg),
         'accounts': [(str(r[0]), r[1]) for r in registrations],
         'characters': [], 'locked': [], 'plan': None, 'donors': [], 'relic_mode': 'current',
+        'preserve_sets': True,
         'can_apply': can_apply(user), 'dry_run': True,
     }
     return context
@@ -240,11 +241,13 @@ def _spawn(coro):
 
 
 @personal_plates.scoped_job
-async def _calculate(token, user, plates, code, source, raw_csv, locked, force_refresh, relic_mode='current', dry_run=True, *, reconnect=False, thresholds=None, turn_order=(), deep_search=False, project=None, project_id=""):
+async def _calculate(token, user, plates, code, source, raw_csv, locked, force_refresh,
+                     relic_mode='current', dry_run=True, *, reconnect=False, thresholds=None,
+                     turn_order=(), deep_search=False, project=None, project_id="", preserve_sets=True):
     dry_run = bool(dry_run) or not can_apply(user)
     data = {'selected_plates': plates, 'locked': locked, 'game_source': source == 'game', 'ally_code': code,
             'relic_mode': relic_mode, 'dry_run': dry_run, 'deep_search': deep_search, 'thresholds': thresholds or {}, 'turn_order': turn_order,
-            'optimizer_engine': user.get('optimizer_engine', 'server')}
+            'optimizer_engine': user.get('optimizer_engine', 'server'), 'preserve_sets': preserve_sets}
     if project is not None:
         data.update(project=project, project_id=project_id)
     try:
@@ -274,7 +277,7 @@ async def _calculate(token, user, plates, code, source, raw_csv, locked, force_r
             names = await asyncio.to_thread(database.get_game_unit_names, list(rows.keys() | units.keys()))
             data['browser_inputs'] = dict(members=members, rows=rows, units=units, tiers=tiers, mods=mods,
                 names=names, locked=locked, relic_mode=relic_mode, turn_order=turn_order, deep_search=deep_search,
-                character_priority=project is not None)
+                character_priority=project is not None, preserve_sets=preserve_sets)
             data['browser_engine'] = True
             plans.finish(token, 'browser', data)
             return
@@ -282,6 +285,7 @@ async def _calculate(token, user, plates, code, source, raw_csv, locked, force_r
         results, passed, optimal, donors = await mod_optimizer_v2.optimize(
             comlink, calc, plates, code, mods, user['guild_id'], locked, force_refresh,
             units_override=snap['roster'] if source == 'game' else None, relic_mode=relic_mode,
+            preserve_sets=preserve_sets,
             **({'project': project} if project is not None else {}),
             **({'deep_search': True} if deep_search else {}),
             **({'thresholds': thresholds} if thresholds else {}),
@@ -815,7 +819,7 @@ async def optimizer_continue(request: Request, plan: str = Form(), csrf: str = F
         snap = await game_mod_actions.snapshot(user, code, read_only=True, **personal)
         results, missing = plans.restore_results(data, snap)
         preview = {key: data[key] for key in ('preset_restore', 'preset_name', 'saved_preset_id',
-                                              'requirements_fingerprint', 'selected_plates') if key in data}
+                                              'requirements_fingerprint', 'selected_plates', 'preserve_sets') if key in data}
         preview.update(results=results, missing_mods=missing, locked=plans.get_locks(owner, guild_id, code),
                        connection=snap['connection'], fingerprint=snap['fingerprint'], external_account=bool(personal),
                        game_source=True, dry_run=False, resume_preview=True)
@@ -847,6 +851,7 @@ async def optimizer_run(
     ally_code: str = Form(default=''),
     locked: list[str] = Form(default=[]),
     relic_mode: str = Form(default='current'),
+    preserve_sets: bool = Form(default=True),
     dry_run: bool = Form(default=False),
     deep_search: bool = Form(default=False),
     faster: list[str] = Form(default=[]),
@@ -861,6 +866,7 @@ async def optimizer_run(
     context = _optimizer_context(user, ally_code=ally_code)
     context["selected_plates"] = plates
     context['relic_mode'] = relic_mode
+    context['preserve_sets'] = preserve_sets
     context['deep_search'] = deep_search
     dry_run = bool(dry_run) or not can_apply(user)
     context['dry_run'] = dry_run
@@ -944,7 +950,7 @@ async def optimizer_run(
             mod_optimizer_v2.validate_inventory(mod_optimizer.parse_mods_csv(raw_csv))
         else:
             raise ValueError('Выберите чтение из игры или загрузите CSV.')
-        job_data = {'selected_plates': plates, 'locked': locked, 'relic_mode': relic_mode,
+        job_data = {'selected_plates': plates, 'locked': locked, 'relic_mode': relic_mode, 'preserve_sets': preserve_sets,
                     'dry_run': dry_run, 'deep_search': deep_search, 'turn_order': turn_order}
         if project is not None:
             job_data.update(project=project, project_id=project_id)
@@ -954,7 +960,8 @@ async def optimizer_run(
         context['error'] = str(error)
         return _render(request, context)
     _spawn(_calculate(token, {**user, 'optimizer_engine': engine}, plates, code, source, raw_csv, locked, force_refresh, relic_mode, dry_run,
-                      reconnect=reconnect, **({'project': project, 'project_id': project_id} if project is not None else {}),
+                      reconnect=reconnect, preserve_sets=preserve_sets,
+                      **({'project': project, 'project_id': project_id} if project is not None else {}),
                       **({'deep_search': True} if deep_search else {}), **({'thresholds': thresholds} if thresholds else {}),
                       **({'turn_order': turn_order} if turn_order else {})))
     return RedirectResponse('/mod-optimizer?plan=' + token, status_code=303)

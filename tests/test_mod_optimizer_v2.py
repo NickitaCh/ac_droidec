@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from services import mod_optimizer_v2 as engine, mod_optimizer_plans as plans
+from services import mod_optimizer_browser as browser, mod_optimizer_v2 as engine, mod_optimizer_plans as plans
 from services import game_mod_actions as actions, game_account as ga
 
 
@@ -197,6 +197,62 @@ class RealStatCalcTests(unittest.TestCase):
 
 
 class AllocationTests(unittest.TestCase):
+    def test_optional_speed_does_not_replace_lukes_health_sets(self):
+        unit = {'currentLevel': 85, 'currentTier': 13}
+        current = [mod(f'health{s}', s, 'LUKE', speed=30 + (s >= 4)) for s in range(1, 7)]
+        faster = [mod(f'offense{s}', s, speed=current[s - 1]['primary']['value'] + 3, set_id=2)
+                  for s in range(1, 5)]
+        rows = {'LUKE': {'P': [row(value=280), row(value=325, priority='optional'),
+                               row('Health', 95000, priority='optional'),
+                               row('ModSet', 1, skill='1', priority='optional'),
+                               row('ModSet', 1, skill='4', priority='optional')]}}
+        args = (None, {'P': ['LUKE']}, rows, {'LUKE': unit}, {}, current + faster, {})
+
+        def modeled_stats(calc_instance, modeled_unit):
+            stats = calc(calc_instance, modeled_unit)
+            return {**stats, 'Health': 68653 + (stats['Speed'] - 283) * 2200}
+
+        with patch.object(engine.stat_engine, 'calc_final_stats', modeled_stats):
+            protected, passed, _, _ = engine.calculate(*args)
+        self.assertEqual(passed, ['P'])
+        speed = next(check for check in protected[0]['passed'] if check['stat_name'] == 'Speed')
+        health_sets = next(check for check in protected[0]['passed'] if check['stat_name'] == 'ModSet')
+        self.assertEqual((speed['current'], health_sets['current']), (283, 3))
+
+    def test_set_preservation_protects_recipient_and_donor(self):
+        unit = {'currentLevel': 85, 'currentTier': 13}
+        mods = [mod(f'A{s}', s, 'A', speed=5, set_id=4 if s <= 4 else 1) for s in range(1, 7)]
+        mods += [mod('donor', 1, 'B', speed=35), mod('pair', 2, 'B', speed=5),
+                 mod('free', 1, speed=30)]
+        args = (None, {'P': ['A']}, {'A': {'P': [row(value=158)]}}, {'A': unit, 'B': unit}, {}, mods, {})
+        with patch.object(engine.stat_engine, 'calc_final_stats', calc):
+            safe, passed, _, donors = engine.calculate(*args)
+            self.assertEqual(passed, [])
+            self.assertEqual({m['id'] for m in safe[0]['used_mods']}, {f'A{s}' for s in range(1, 7)})
+            self.assertEqual(donors, [])
+            loose, passed, _, donors = engine.calculate(*args, preserve_sets=False)
+            prepared = dict(zip(('members', 'rows', 'units', 'tiers', 'mods', 'names'), args[1:]),
+                            locked=[], relic_mode='current', preserve_sets=True)
+            with self.assertRaisesRegex(ValueError, 'сет'):
+                browser.assess(None, prepared, {'A': ['free', 'A2', 'A3', 'A4', 'A5', 'A6']})
+        self.assertEqual(passed, ['P'])
+        self.assertIn('donor', {m['id'] for m in loose[0]['used_mods']})
+        self.assertEqual(donors[0]['lost_sets'], [engine.stat_engine.MOD_SET_NAMES_RU[1]])
+
+    def test_only_spare_set_pieces_can_be_allocated_from_donor(self):
+        unit = {'currentLevel': 85, 'currentTier': 13}
+        mods = [mod(f'A{s}', s, 'A', speed=5) for s in range(1, 7)]
+        mods += [mod(f'B{s}', s, 'B', speed=25) for s in range(1, 4)]
+        units, rows = {'A': unit, 'B': unit}, {'A': {'P': [row(value=165)]}}
+        prepared = dict(members={'P': ['A']}, rows=rows, units=units, tiers={}, mods=mods, names={},
+                        locked=[], relic_mode='current', preserve_sets=True)
+        with patch.object(engine.stat_engine, 'calc_final_stats', calc):
+            _, passed, _, donors = engine.calculate(None, {'P': ['A']}, rows, units, {}, mods, {})
+            with self.assertRaisesRegex(ValueError, 'донора'):
+                browser.assess(None, prepared, {'A': ['B1', 'B2', 'A3', 'A4', 'A5', 'A6']})
+        self.assertEqual(passed, [])
+        self.assertEqual([(d['removed'], d['lost_sets']) for d in donors], [(1, [])])
+
     def test_every_numeric_row_constrains_the_allocation(self):
         candidates = {'A': [candidate([], 100, True), candidate([mod('fast')], 200), candidate([mod('balanced')], 160)]}
         rows = {'A': {'P': [row(value=150), row(value=170, op='<=')]}}
@@ -394,16 +450,19 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(engine.database, 'get_skill_omicron_tiers', return_value={}), \
                 patch.object(engine.database, 'get_game_unit_name', side_effect=lambda b: b), \
                 patch.object(engine.stat_engine, 'calc_final_stats', calc):
-            results, passed, _, donors = await engine.optimize(None, None, ['P'], '123', mods, 1, units_override=units)
+            results, passed, _, donors = await engine.optimize(
+                None, None, ['P'], '123', mods, 1, units_override=units, preserve_sets=False)
             self.assertEqual(passed, ['P'])
             self.assertGreater(len(donors), 0)
             self.assertTrue(any(d['removed'] for d in donors))
             self.assertTrue(results[0]['ok'])
-            results, passed, _, donors = await engine.optimize(None, None, ['P'], '123', mods, 1, locked=['D'], units_override=units)
+            results, passed, _, donors = await engine.optimize(
+                None, None, ['P'], '123', mods, 1, locked=['D'], units_override=units, preserve_sets=False)
             self.assertEqual(passed, [])
             self.assertEqual(donors, [])
             self.assertTrue(all(m['equipped_to'] == 'A' for m in results[0]['used_mods']))
-            results, passed, _, donors = await engine.optimize(None, None, ['P'], '123', mods, 1, locked=['A'], units_override=units)
+            results, passed, _, donors = await engine.optimize(
+                None, None, ['P'], '123', mods, 1, locked=['A'], units_override=units, preserve_sets=False)
             self.assertTrue(results[0]['locked'])
             self.assertEqual({m['id'] for m in results[0]['used_mods']}, {f'A{s}' for s in range(1, 7)})
             self.assertEqual(donors, [])

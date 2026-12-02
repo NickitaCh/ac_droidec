@@ -265,6 +265,9 @@
             <div class="mo-options mo-lock-list">{% for key, name in characters %}<label class="checkbox" data-lock-name="{{ name|lower }} {{ key|lower }}"><input type="checkbox" name="locked" value="{{ key }}" {% if key in locked %}checked{% endif %}>{{ name }}</label>{% endfor %}</div>
         </details>
         <p class="muted">Модули с незаблокированных доноров можно снимать. Все затронутые персонажи и ухудшения показаны в результате.</p>
+        <input type="hidden" name="preserve_sets" value="0">
+        <label class="checkbox"><input type="checkbox" name="preserve_sets" value="1" {% if preserve_sets|default(true) %}checked{% endif %} aria-describedby="mo-preserve-sets-help">Сохранять сеты</label>
+        <p class="muted" id="mo-preserve-sets-help">Сохраняет активные сеты у участников подбора и доноров. Выключите, чтобы разрешить разбирать сеты ради целей подбора.</p>
         <label class="checkbox"><input type="checkbox" name="deep_search" value="1" {% if deep_search %}checked{% endif %}>Углублённый подбор (дольше обычного)</label>
         <label class="checkbox"><input type="checkbox" name="dry_run" value="1" {% if dry_run|default(true) or not can_apply %}checked{% endif %} {% if not can_apply %}disabled{% endif %}>Dry run — без перестановки модулей в игре</label>
         {% if not can_apply %}<p class="muted">Игрокам доступен только просмотр результата. Применение в игре отключено.</p>{% endif %}
@@ -600,7 +603,7 @@ document.getElementById('mo-lock-search')?.addEventListener('input',e=>{
 function requireRecalculation() {
  const button=document.getElementById('mo-apply');if(button){button.disabled=true;document.getElementById('mo-changed').hidden=false;}
 }
-document.querySelectorAll('input[name=locked],input[name=plates],select[name=relic_mode],input[name=dry_run],input[name^=threshold_]').forEach(el=>el.addEventListener('change',()=>{
+document.querySelectorAll('input[name=locked],input[name=plates],select[name=relic_mode],input[name=preserve_sets][type=checkbox],input[name=dry_run],input[name^=threshold_]').forEach(el=>el.addEventListener('change',()=>{
  requireRecalculation();
  const summary=document.querySelector('.mo-locks summary');if(summary)summary.textContent='Заблокированные персонажи · '+document.querySelectorAll('input[name=locked]:checked').length;
 }));

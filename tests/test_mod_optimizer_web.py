@@ -92,9 +92,27 @@ class OptimizerWebTests(unittest.TestCase):
             job = plans.get(token, 'owner', 1)
             self.assertEqual(job['data']['locked'], ['A'])
             self.assertEqual(job['data']['relic_mode'], 'plate')
+            self.assertTrue(job['data']['preserve_sets'])
             pending = client.get(response.headers['location'])
             self.assertIn('Идёт подбор', pending.text)
             self.assertNotIn('action="/mod-optimizer/apply"', pending.text)
+
+    def test_set_preservation_checkbox_posts_both_states(self):
+        with TestClient(self.app) as client, patch.object(route, '_spawn', side_effect=lambda coro: coro.close()):
+            fields = {'csrf': self.csrf(client), 'source': 'game', 'plates': 'P', 'ally_code': '123456789'}
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    files = [(name, (None, value)) for name, value in fields.items()]
+                    files.append(('preserve_sets', (None, '0')))
+                    if enabled:
+                        files.append(('preserve_sets', (None, '1')))
+                    response = client.post('/mod-optimizer', files=files, follow_redirects=False)
+                    self.assertEqual(response.status_code, 303)
+                    location = response.headers['location']
+                    token = location.split('plan=')[1]
+                    job = plans.get(token, 'owner', 1)
+                    self.assertEqual(job['data']['preserve_sets'], enabled)
+                    plans.finish(token, 'ready', job['data'])
 
     def test_private_project_save_reopen_and_run_without_plate(self):
         draft = {'name': 'Raid project', 'characters': [{'base': 'A', 'enabled': True, 'rules': [
@@ -197,9 +215,11 @@ class OptimizerWebTests(unittest.TestCase):
         token = plans.create('owner', 1, '123456789', {})
         plans.finish(token, 'error', {'connection_action': 'login', 'selected_plates': ['P'],
                                       'locked': ['A'], 'relic_mode': 'plate', 'thresholds': {'123': 290.0},
-                                      'optimizer_engine': 'browser'})
+                                      'optimizer_engine': 'browser', 'preserve_sets': False})
         with TestClient(self.app) as client:
-            self.assertNotIn('id="mo-reconnect-dialog"', client.get('/mod-optimizer').text)
+            default_page = client.get('/mod-optimizer').text
+            self.assertNotIn('id="mo-reconnect-dialog"', default_page)
+            self.assertIn('name="preserve_sets" value="1" checked', default_page)
             page = client.get('/mod-optimizer?plan=' + token)
             self.assertEqual(page.status_code, 200)
             self.assertIn('id="mo-reconnect-dialog"', page.text)
@@ -210,6 +230,7 @@ class OptimizerWebTests(unittest.TestCase):
             self.assertIn('name="locked" value="A" checked', page.text)
             self.assertIn('name="threshold_123" value="290.0"', page.text)
             self.assertIn('<option value="browser" selected>', page.text)
+            self.assertNotIn('name="preserve_sets" value="1" checked', page.text)
 
     def test_ready_report_apply_confirmation_and_one_shot(self):
         token = plans.create('owner', 1, '123456789', {})
