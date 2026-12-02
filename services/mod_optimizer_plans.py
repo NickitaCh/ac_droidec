@@ -9,6 +9,8 @@ import time
 import database
 
 TTL = 3600
+APPLY_TIMEOUT = 180
+INTERRUPTED_MESSAGE = 'Связь с исполнителем прервалась. Проверьте оставшиеся переносы.'
 
 
 @contextmanager
@@ -62,10 +64,17 @@ def set_locks(owner, guild_id, code, characters):
                    (str(owner), guild_id, str(code), json.dumps(sorted(set(characters)))))
 
 
+def _pause_stale_apply(db, ally_code, now):
+    db.execute("""UPDATE mod_optimizer_plans SET state='partial', message=?, updated=?
+                  WHERE ally_code=? AND state='applying' AND updated<=?""",
+               (INTERRUPTED_MESSAGE, now, ally_code, now - APPLY_TIMEOUT))
+
+
 def create(owner, guild_id, ally_code, data):
     now, token = time.time(), secrets.token_urlsafe(24)
     with _db() as db:
         db.execute('BEGIN IMMEDIATE')
+        _pause_stale_apply(db, str(ally_code), now)
         active = db.execute("SELECT 1 FROM mod_optimizer_plans WHERE owner=? AND ally_code=? "
                             "AND state IN ('running','browser','applying') AND updated>?", (str(owner), str(ally_code), now - TTL)).fetchone()
         if active:
@@ -88,10 +97,12 @@ def get(token, owner, guild_id):
         raise ValueError('План не найден.')
     result = dict(row)
     result['data'] = json.loads(result['data'])
-    result['expired'] = time.time() - result['created'] > TTL
-    if time.time() - result['updated'] > TTL and result['state'] in ('running', 'browser', 'applying'):
-        result['message'] = 'Задача прервана или превысила время ожидания. Сначала проверьте расстановку в игре.'
-        result['state'] = 'error'
+    now = time.time()
+    result['expired'] = now - result['created'] > TTL
+    if now - result['updated'] >= APPLY_TIMEOUT and result['state'] == 'applying':
+        result.update(state='partial', message=INTERRUPTED_MESSAGE)
+    elif now - result['updated'] > TTL and result['state'] in ('running', 'browser'):
+        result.update(state='error', message='Расчёт прерван или превысил время ожидания.')
     return result
 
 
@@ -130,6 +141,24 @@ def save_baseline(owner, guild_id, code, mods, *, name='', units=None, scope=Non
     return token
 
 
+def replace_saved(preset, mods, *, units, scope):
+    payload = json.dumps(dict(baseline=mods, preset_name=preset['data'].get('preset_name') or '',
+                              preset_units=units, preset_scope=scope), ensure_ascii=False)
+    with _db() as db:
+        count = db.execute("""UPDATE mod_optimizer_saved SET kind='baseline', data=?, created=?
+                              WHERE id=? AND owner=? AND guild_id=? AND ally_code=? AND created=?""",
+                           (payload, time.time(), preset['id'], preset['owner'], preset['guild_id'],
+                            preset['ally_code'], preset['created'])).rowcount
+    if not count:
+        raise ValueError('Подборка уже изменена или удалена. Откройте её заново.')
+
+
+def delete_saved(token, owner, guild_id, code):
+    with _db() as db:
+        return bool(db.execute("DELETE FROM mod_optimizer_saved WHERE id=? AND owner=? AND guild_id=? AND ally_code=?",
+                               (token, str(owner), guild_id, code)).rowcount)
+
+
 def baseline_units(preset):
     return set(preset.get('preset_units') or ()) | {
         mod['equipped_to'] for mod in preset['baseline'] if mod.get('equipped_to')
@@ -137,7 +166,7 @@ def baseline_units(preset):
 
 
 def restore_results(preset, snapshot, *, selected=None):
-    """Build the exact saved assignment using the account's current copies of the mods."""
+    """Resolve saved modules by ID. An unavailable module leaves its saved slot empty."""
     mods = {m['id']: m for m in snapshot['mods']}
     if 'baseline' in preset:
         known = baseline_units(preset)
@@ -149,14 +178,24 @@ def restore_results(preset, snapshot, *, selected=None):
                 desired[mod['equipped_to']].append(mod)
     else:
         desired = {r['base_id']: r['used_mods'] for r in preset.get('results', []) if r.get('owned')}
+        for row in preset.get('missing_mods', []):
+            if row['unit'] in desired:
+                desired[row['unit']] = [*desired[row['unit']], row['mod']]
     if not desired:
         raise ValueError('В пресете нет раскладки для восстановления.')
     if any(base not in snapshot['unit_ids'] for base in desired):
         raise ValueError('В аккаунте больше нет персонажа из пресета.')
-    if any(m['id'] not in mods for group in desired.values() for m in group):
-        raise ValueError('Часть модулей из пресета отсутствует. Сохраните новую сборку.')
-    return [{'owned': True, 'base_id': base, 'used_mods': [mods[m['id']] for m in group]}
-            for base, group in desired.items()]
+    results, missing = [], []
+    for base, group in desired.items():
+        results.append({'owned': True, 'base_id': base, 'used_mods': [mods[m['id']] for m in group if m['id'] in mods]})
+        missing.extend({'unit': base, 'mod': m} for m in group if m['id'] not in mods)
+    return results, missing
+
+
+def calculation_stage(token, stage):
+    with _db() as db:
+        db.execute("""UPDATE mod_optimizer_plans SET data=json_set(data, '$.calculation_stage', ?)
+                      WHERE id=? AND state='running'""", (stage, token))
 
 
 def finish(token, state, data, message='', expected='running'):
@@ -172,16 +211,17 @@ def claim(token, owner, guild_id):
         db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT * FROM mod_optimizer_plans WHERE id=? AND owner=? AND guild_id=?',
                          (token, str(owner), guild_id)).fetchone()
-        if row is None or row['state'] != 'ready' or time.time() - row['created'] > TTL:
+        now = time.time()
+        if row is None or row['state'] != 'ready' or now - row['created'] > TTL:
             raise ValueError('План устарел или уже применялся. Выполните новый расчёт.')
         if not json.loads(row['data']).get('game_source'):
             raise ValueError('План по CSV нельзя применить к игре.')
         if json.loads(row['data']).get('dry_run', True):
             raise ValueError('Этот план рассчитан только для Dry run и не может быть применён.')
-        active = db.execute("SELECT 1 FROM mod_optimizer_plans WHERE owner=? AND ally_code=? "
-                            "AND state='applying' AND id<>? AND updated>?",
-                            (str(owner), row['ally_code'], token, time.time() - TTL)).fetchone()
+        _pause_stale_apply(db, row['ally_code'], now)
+        active = db.execute("SELECT 1 FROM mod_optimizer_plans WHERE ally_code=? AND state='applying'",
+                            (row['ally_code'],)).fetchone()
         if active:
             raise ValueError('Для аккаунта уже применяется другой план.')
-        db.execute("UPDATE mod_optimizer_plans SET state='applying', updated=? WHERE id=?", (time.time(), token))
+        db.execute("UPDATE mod_optimizer_plans SET state='applying', updated=? WHERE id=?", (now, token))
     return json.loads(row['data'])

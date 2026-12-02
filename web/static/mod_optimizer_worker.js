@@ -12,17 +12,17 @@ async function initialize() {
     self.solveBrowserLP = (model, seconds) => JSON.stringify(solver.solve(model, {
         time_limit: seconds, output_flag: false, threads: 1, random_seed: 0
     }));
-    self.optimizerProgress = message => self.postMessage({type: 'progress', message});
+    self.optimizerProgress = (message, stage) => self.postMessage({type: 'progress', message, stage});
     return python;
 }
 self.onmessage = async ({data}) => {
     try {
-        self.postMessage({type: 'progress', message: 'Загружаю вычислитель…'});
+        self.postMessage({type: 'progress', message: 'Загружаю вычислитель…', stage: 2});
         boot ||= initialize();
         const python = await boot;
         python.globals.set('browser_payload_json', JSON.stringify(data.payload));
         await python.runPythonAsync(data.source);
-        self.postMessage({type: 'progress', message: 'Подбираю сборки и распределяю модули…'});
+        self.postMessage({type: 'progress', message: 'Подбираю сборки и распределяю модули…', stage: 3});
         await python.runPythonAsync(`
 from js import solveBrowserLP, optimizerProgress
 class BrowserSolver(pulp.LpSolver):

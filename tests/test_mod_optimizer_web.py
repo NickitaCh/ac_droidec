@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 import tempfile
@@ -13,6 +14,12 @@ from services import game_account as ga, game_mod_actions as actions, mod_optimi
 from services.registration import RegistrationResult
 from web.routes import mod_optimizer as route
 from web.deps import require_member_access
+
+
+def game_mod(mod_id, owner, slot=1):
+    return {'id': mod_id, 'equipped_to': owner, 'slot_id': slot, 'rarity': 5,
+            'set_id': 1, 'set_name': 'Health',
+            'primary': {'name': 'Health', 'unit_stat_id': 1, 'is_percent': True, 'value': 5}}
 
 
 class OptimizerWebTests(unittest.TestCase):
@@ -189,19 +196,27 @@ class OptimizerWebTests(unittest.TestCase):
     def test_expired_plan_offers_warned_retry_with_preserved_settings(self):
         token = plans.create('owner', 1, '123456789', {})
         plans.finish(token, 'error', {'connection_action': 'login', 'selected_plates': ['P'],
-                                      'locked': ['A'], 'relic_mode': 'plate'})
+                                      'locked': ['A'], 'relic_mode': 'plate', 'thresholds': {'123': 290.0},
+                                      'optimizer_engine': 'browser'})
         with TestClient(self.app) as client:
+            self.assertNotIn('id="mo-reconnect-dialog"', client.get('/mod-optimizer').text)
             page = client.get('/mod-optimizer?plan=' + token)
             self.assertEqual(page.status_code, 200)
+            self.assertIn('id="mo-reconnect-dialog"', page.text)
+            self.assertIn('Нужно войти в игру заново', page.text)
             self.assertIn(ga.LOGIN_WARNING, page.text)
-            self.assertIn('name="source" value="reconnect"', page.text)
+            self.assertIn('form="mo-run" name="source" value="reconnect"', page.text)
             self.assertIn('name="plates" value="P" checked', page.text)
             self.assertIn('name="locked" value="A" checked', page.text)
+            self.assertIn('name="threshold_123" value="290.0"', page.text)
+            self.assertIn('<option value="browser" selected>', page.text)
 
     def test_ready_report_apply_confirmation_and_one_shot(self):
         token = plans.create('owner', 1, '123456789', {})
         data = {'game_source': True, 'dry_run': False, 'operation_count': 2, 'results': [], 'mods_total': 10,
-                'plates_passed': ['P'], 'plates_total': 1, 'selected_plates': ['P'], 'locked': ['A']}
+                'plates_passed': ['P'], 'plates_total': 1, 'selected_plates': ['P'], 'locked': ['A'],
+                'transfer': {'used': 1, 'peak': 2, 'final': 1, 'limit': 500, 'cost': 4750,
+                             'credits': 10000, 'errors': [], 'modules': 1, 'units': 2}}
         plans.finish(token, 'ready', data)
         with TestClient(self.app) as client:
             csrf = self.csrf(client)
@@ -242,7 +257,7 @@ class OptimizerWebTests(unittest.TestCase):
                 baseline = client.post('/mod-optimizer/baseline', data={'csrf': csrf, 'ally_code': '123456789'})
             snapshot.assert_awaited_once_with(self.user, '123456789', read_only=True)
             self.assertEqual(baseline.status_code, 200)
-            self.assertIn('Baseline · 1 модулей', baseline.text)
+            self.assertIn('Состав подборки · Модулей: 1', baseline.text)
             self.assertIn('Персонаж', baseline.text)
 
     def test_baseline_expiry_preserves_selection_and_requires_explicit_reconnect(self):
@@ -252,7 +267,7 @@ class OptimizerWebTests(unittest.TestCase):
             with patch.object(actions, 'snapshot', new=AsyncMock(side_effect=ga.SessionExpired('Войдите в игру заново.'))):
                 page = client.post('/mod-optimizer/baseline', data=data)
             self.assertEqual(page.status_code, 200)
-            self.assertIn('Войти заново и сохранить раскладку', page.text)
+            self.assertIn('Войти заново и сохранить подборку', page.text)
             self.assertIn('value="Рейд"', page.text)
             self.assertIn('name="characters" value="A" checked', page.text)
             reconnect.assert_not_awaited()
@@ -264,9 +279,9 @@ class OptimizerWebTests(unittest.TestCase):
                                                optimizer_read=True)
 
     def test_named_preset_preview_restores_current_copies_and_requires_confirmation(self):
-        mod = {'id': 'm1', 'equipped_to': 'A', 'slot_id': 1, 'set_id': 1, 'set_name': 'Health',
-               'primary': {'name': 'Health', 'unit_stat_id': 1, 'is_percent': True, 'value': 5}}
-        snap = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [mod], 'fingerprint': 'old', 'connection': 'same'}
+        mod = game_mod('m1', 'A')
+        snap = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [mod],
+                'fingerprint': 'old', 'connection': 'same', 'credits': 10000}
         with TestClient(self.app) as client, patch.object(ga, 'require_pilot'):
             csrf = self.csrf(client)
             with patch.object(actions, 'snapshot', new=AsyncMock(return_value=snap)):
@@ -280,7 +295,7 @@ class OptimizerWebTests(unittest.TestCase):
                     patch.object(actions, 'apply', new=AsyncMock()) as apply:
                 preview = client.post('/mod-optimizer/restore', data={'csrf': csrf, 'plan': token})
                 self.assertEqual(preview.status_code, 200)
-                self.assertIn('Переодевание · Рейд', preview.text)
+                self.assertIn('Проверка перед установкой · Рейд', preview.text)
                 self.assertIn('B — снять 1', preview.text)
                 self.assertIn('Персонаж — надеть 1', preview.text)
                 draft = str(preview.url).split('plan=')[1]
@@ -293,8 +308,100 @@ class OptimizerWebTests(unittest.TestCase):
             data = plans.get(draft, 'owner', 1)['data']
             self.assertEqual(data['fingerprint'], 'fresh')
             self.assertEqual(data['results'][0]['used_mods'][0]['equipped_to'], 'B')
-            with patch.object(actions, 'snapshot', new=AsyncMock(return_value={**fresh, 'mods': []})):
-                self.assertEqual(client.post('/mod-optimizer/restore', data={'csrf': csrf, 'plan': token}).status_code, 409)
+
+    def test_missing_saved_module_leaves_its_slot_empty_and_preserves_restoration(self):
+        missing = game_mod('sold', 'A')
+        retained = game_mod('retained', 'A', 2)
+        current = game_mod('wrong', 'A')
+        token = plans.save_baseline('owner', 1, '123456789', [missing, retained],
+                                    name='Рейд', units=['A'], scope='selected')
+        live = [current, {**retained, 'equipped_to': None}]
+        snap = {'unit_ids': {'A': 'a'}, 'mods': live,
+                'fingerprint': 'fresh', 'connection': 'c', 'credits': 10000}
+        with TestClient(self.app) as client, patch.object(actions, 'snapshot', new=AsyncMock(return_value=snap)), \
+                patch.object(actions, 'apply', new=AsyncMock()) as apply:
+            response = client.post('/mod-loadouts/restore', data={'csrf': self.csrf(client), 'plan': token})
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('Отсутствующие модули', response.text)
+            self.assertIn('Персонаж', response.text)
+            self.assertIn(route._mod_summary(missing), response.text)
+            self.assertIn('action="/mod-loadouts/apply"', response.text)
+            draft = response.url.params['plan']
+            data = plans.get(draft, 'owner', 1)['data']
+            self.assertEqual(data['missing_mods'], [{'unit': 'A', 'mod': missing}])
+            self.assertEqual(data['results'][0]['used_mods'], [live[1]])
+            moves, _ = actions.plan_operations(live, data['results'], set(), snap['credits'])
+            self.assertEqual([mid for step in moves for mid in step['remove']], ['wrong'])
+            self.assertEqual([mid for step in moves for mid in step['equip']], ['retained'])
+            apply.assert_not_awaited()
+
+    def test_abandoned_application_rebuilds_remaining_transfers_from_game(self):
+        a = game_mod('done', 'A')
+        b = game_mod('remaining', None)
+        progress = {'A': 'a', 'B': 'b'}
+        live = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [a, b], 'progress': progress,
+                'fingerprint': plans.fingerprint([a, b], progress), 'connection': 'now', 'credits': 10000}
+        final_mods = [a, {**b, 'equipped_to': 'B'}]
+        final = {**live, 'mods': final_mods, 'fingerprint': plans.fingerprint(final_mods, progress)}
+        data = {'preset_restore': True, 'game_source': True, 'dry_run': False, 'locked': [],
+                'results': [{'owned': True, 'base_id': 'A', 'used_mods': [a]},
+                            {'owned': True, 'base_id': 'B', 'used_mods': [b]}],
+                'in_flight': {'step': 1, 'total': 2, 'unit': 'A'}, 'operation_count': 2}
+        now = plans.time.time()
+        with patch.object(plans.time, 'time', return_value=now - plans.APPLY_TIMEOUT - 1):
+            token = plans.create('owner', 1, '123456789', data)
+            plans.finish(token, 'ready', data)
+            plans.claim(token, 'owner', 1)
+        deferred = []
+        with TestClient(self.app) as client, patch.object(actions, 'snapshot', new=AsyncMock(side_effect=[live, live, final])) as snapshot, \
+                patch.object(route, '_spawn', side_effect=deferred.append), \
+                patch.object(ga, '_read_payload', new=AsyncMock()) as rpc, \
+                patch.object(actions, 'request', return_value=b'fixed') as request:
+            form = {'csrf': self.csrf(client), 'plan': token}
+            self.assertEqual(plans.get(token, 'owner', 1)['state'], 'partial')
+            self.assertEqual(client.post('/mod-loadouts/continue', data={**form, 'csrf': 'bad'}).status_code, 403)
+            self.assertEqual(client.post('/mod-optimizer/continue', data=form).status_code, 404)
+            snapshot.assert_not_awaited()
+            resumed = client.post('/mod-loadouts/continue', data=form, follow_redirects=False)
+            self.assertEqual(resumed.status_code, 303, resumed.text)
+            replacement = resumed.headers['location'].split('plan=')[1]
+            self.assertNotEqual(replacement, token)
+            snapshot.assert_awaited_once()
+            self.assertEqual(snapshot.await_args.kwargs, {'read_only': True})
+            rpc.assert_not_awaited()
+            self.assertEqual(deferred, [])
+            with self.assertRaises(ValueError):
+                plans.finish(token, 'applying', data, expected='applying')
+            self.assertEqual(plans.get(replacement, 'owner', 1)['data']['operation_count'], 1)
+            self.assertEqual(client.post('/mod-loadouts/apply', data={'csrf': form['csrf'], 'plan': replacement}).status_code, 400)
+            confirmed = client.post('/mod-loadouts/apply', data={'csrf': form['csrf'], 'plan': replacement, 'confirm': '1'},
+                                    follow_redirects=False)
+            self.assertEqual(confirmed.status_code, 303)
+            self.assertEqual(len(deferred), 1)
+            asyncio.run(deferred.pop())
+            rpc.assert_awaited_once()
+            request.assert_called_once_with(live, {'unit': 'B', 'remove': [], 'equip': ['remaining']})
+            self.assertEqual(plans.get(replacement, 'owner', 1)['state'], 'complete')
+
+    def test_credit_shortage_blocks_application_and_can_be_rechecked(self):
+        mod = game_mod('m', 'A')
+        token = plans.save_baseline('owner', 1, '123456789', [mod], name='Рейд', units=['A'])
+        snap = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [{**mod, 'equipped_to': 'B'}],
+                'fingerprint': 'same', 'connection': 'c', 'credits': 0}
+        replenished = {**snap, 'credits': 4750}
+        with TestClient(self.app) as client, patch.object(actions, 'snapshot', new=AsyncMock(side_effect=[snap, replenished])), \
+                patch.object(route, '_spawn') as spawn:
+            form = {'csrf': self.csrf(client), 'plan': token}
+            preview = client.post('/mod-loadouts/restore', data=form)
+            self.assertIn('Не хватает кредитов:', preview.text)
+            self.assertNotIn('action="/mod-loadouts/apply"', preview.text)
+            form['plan'] = preview.url.params['plan']
+            blocked = client.post('/mod-loadouts/apply', data={**form, 'confirm': '1'})
+            self.assertEqual(blocked.status_code, 409)
+            refreshed = client.post('/mod-loadouts/continue', data=form)
+            self.assertEqual(refreshed.status_code, 200)
+            self.assertIn('action="/mod-loadouts/apply"', refreshed.text)
+            spawn.assert_not_called()
 
     def test_refresh_and_save_different_loadouts_after_in_game_changes(self):
         mod = {'id': 'm1', 'equipped_to': 'A', 'slot_id': 1, 'set_id': 1, 'set_name': 'Health',
@@ -308,10 +415,17 @@ class OptimizerWebTests(unittest.TestCase):
             self.assertIn('href="/mod-loadouts"', optimizer.text)
             self.assertNotIn('Сохранённые подборки', optimizer.text)
             loadouts = client.get('/mod-loadouts')
-            self.assertIn('action="/mod-loadouts/baseline"', loadouts.text)
+            self.assertNotIn('action="/mod-loadouts/baseline"', loadouts.text)
+            self.assertIn('Создать подборку', loadouts.text)
+            create = client.get('/mod-loadouts', params={'create': 1})
+            self.assertIn('<h1>Новая подборка</h1>', create.text)
+            self.assertIn('action="/mod-loadouts/baseline"', create.text)
             self.assertNotIn('Параметры подбора', loadouts.text)
             with patch.object(actions, 'snapshot', new=AsyncMock(side_effect=[first, second, second])) as read:
-                self.assertEqual(client.post('/mod-loadouts/baseline', data={**form, 'scope': 'selected'}).status_code, 409)
+                invalid = client.post('/mod-loadouts/baseline', data={**form, 'scope': 'selected', 'name': 'Рейд'})
+                self.assertEqual(invalid.status_code, 409)
+                self.assertIn('Выберите хотя бы одного персонажа.', invalid.text)
+                self.assertIn('value="Рейд"', invalid.text)
                 full = client.post('/mod-loadouts/baseline', data={**form, 'scope': 'all', 'name': 'Обычная'},
                                    follow_redirects=False)
                 refresh = client.post('/mod-loadouts/baseline', data={**form, 'scope': 'selected',
@@ -332,13 +446,41 @@ class OptimizerWebTests(unittest.TestCase):
         self.assertEqual(raid['preset_units'], ['B'])
         self.assertEqual(raid['baseline'][0]['equipped_to'], 'B')
 
+    def test_update_and_delete_only_own_loadout_in_both_profiles(self):
+        mod = {'id': 'new', 'equipped_to': 'A', 'slot_id': 1, 'set_id': 1, 'set_name': 'Health',
+               'primary': {'name': 'Health', 'unit_stat_id': 1, 'is_percent': True, 'value': 5}}
+        snapshot = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [mod, {**mod, 'id': 'other', 'equipped_to': 'B'}]}
+        foreign = plans.save_baseline('other-owner', 1, '123456789', [], scope='all')
+        for profile in ('test', 'prod'):
+            self.user['bot_profile'] = profile
+            with self.subTest(profile=profile), patch('services.bot_profiles.guild_profile', return_value=profile), \
+                    TestClient(self.app) as client, \
+                    patch.object(actions, 'snapshot', new=AsyncMock(return_value=snapshot)) as read:
+                token = plans.save_baseline('owner', 1, '123456789', [], name='Рейд', units=['A'], scope='selected')
+                form = {'csrf': self.csrf(client), 'plan': token}
+                for action in ('update', 'delete'):
+                    self.assertEqual(client.post('/mod-loadouts/' + action, data={'plan': token}).status_code, 422)
+                    self.assertEqual(client.post('/mod-loadouts/' + action, data={**form, 'csrf': 'invalid'}).status_code, 403)
+                    self.assertEqual(client.post('/mod-loadouts/' + action, data={**form, 'plan': foreign}).status_code, 404)
+                response = client.post('/mod-loadouts/update', data=form, follow_redirects=False)
+                self.assertEqual(response.status_code, 303)
+                read.assert_awaited_once_with(self.user, '123456789', read_only=True)
+                updated = plans.get(token, 'owner', 1)['data']
+                self.assertEqual(updated['preset_name'], 'Рейд')
+                self.assertEqual(updated['preset_units'], ['A'])
+                self.assertEqual([mod['id'] for mod in updated['baseline']], ['new'])
+                self.assertEqual(client.post('/mod-loadouts/delete', data=form, follow_redirects=False).status_code, 303)
+                with self.assertRaises(ValueError):
+                    plans.get(token, 'owner', 1)
+        self.assertEqual(plans.get(foreign, 'other-owner', 1)['state'], 'saved')
+
     def test_partial_restore_of_empty_slots_can_be_previewed_by_member(self):
         self.user.update(tier='member', is_super_admin=False)
-        mod = {'id': 'm1', 'equipped_to': 'B', 'slot_id': 1, 'set_id': 1, 'set_name': 'Health',
-               'primary': {'name': 'Health', 'unit_stat_id': 1, 'is_percent': True, 'value': 5}}
+        mod = game_mod('m1', 'B')
         token = plans.save_baseline('owner', 1, '123456789', [{**mod, 'id': 'missing', 'equipped_to': 'A'}],
                                     units=['A', 'B'])
-        snap = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [mod], 'fingerprint': 'now', 'connection': 'same'}
+        snap = {'unit_ids': {'A': 'a', 'B': 'b'}, 'mods': [mod],
+                'fingerprint': 'now', 'connection': 'same', 'credits': 10000}
         with TestClient(self.app) as client, patch.object(actions, 'snapshot', new=AsyncMock(return_value=snap)):
             form = {'csrf': self.csrf(client), 'plan': token, 'scope': 'selected'}
             self.assertEqual(client.post('/mod-loadouts/restore', data={**form, 'characters': 'C'}).status_code, 409)
@@ -392,7 +534,7 @@ class OptimizerWebTests(unittest.TestCase):
             self.assertIn('плейтов по прогнозу', report)
             plans.finish(token, 'partial', data, 'Проверка прервана.', expected='ready')
             partial = client.get('/mod-optimizer?plan=' + token)
-            self.assertIn('Применение остановлено', partial.text)
+            self.assertIn('Установка остановилась', partial.text)
             self.assertNotIn('action="/mod-optimizer/apply"', partial.text)
 
 

@@ -75,6 +75,25 @@ def _mod_summary(m: dict) -> str:
     return f"{stat_engine.MOD_SET_NAMES_RU.get(m['set_id'], m['set_name'])} · {mod_optimizer_v2.SLOT_LABELS[m['slot_id']-1]} · {p_text}"
 
 
+def _transfer_preview(data, mods, credits, *, details=False):
+    moves, estimate = game_mod_actions.plan_operations(mods, data['results'], set(data['locked']), credits)
+    data.update(transfer=estimate, operation_count=len(moves))
+    if not details:
+        return
+    missing = data.get('missing_mods', [])
+    names = database.get_game_unit_names(sorted({row['unit'] for row in [*moves, *missing]}))
+    targets = {row['base_id'] for row in data['results']}
+    by_id = {mod['id']: mod for mod in mods}
+    data['restore_moves'] = [
+        {'name': names.get(op['unit'], op['unit']), 'donor': op['unit'] not in targets,
+         'remove': [_mod_summary(by_id[mid]) for mid in op['remove']],
+         'equip': [_mod_summary(by_id[mid]) for mid in op['equip']]} for op in moves]
+    data['missing_details'] = [
+        {'name': names.get(row['unit'], row['unit']),
+         'summary': row['mod'].get('summary') or _mod_summary(row['mod']), 'id': row['mod']['id']}
+        for row in missing]
+
+
 def _enrich_results(results: list[dict]) -> None:
     """Мутирует results на месте — добавляет отформатированные строки для шаблона, чтобы не
     тащить форматирование статов в Jinja."""
@@ -141,7 +160,7 @@ def _preview_moves(results, all_mods):
         result["moves"] = moves
 
 
-def _render(request, context):
+def _render(request, context, *, status_code=200):
     shopping = {}
     reserved = set()
     for result in context.get('results') or []:
@@ -167,7 +186,7 @@ def _render(request, context):
     if not context.get('loadouts_page') and context.get('characters'):
         context['project_options'] = projects.editor_options()
         context['project_list'] = projects.list_projects(context['user'], context['self_ally_code'])
-    return templates.TemplateResponse(request, "mod_optimizer_v2.html", context,
+    return templates.TemplateResponse(request, "mod_optimizer_v2.html", context, status_code=status_code,
                                       headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
 
@@ -224,7 +243,8 @@ def _spawn(coro):
 async def _calculate(token, user, plates, code, source, raw_csv, locked, force_refresh, relic_mode='current', dry_run=True, *, reconnect=False, thresholds=None, turn_order=(), deep_search=False, project=None, project_id=""):
     dry_run = bool(dry_run) or not can_apply(user)
     data = {'selected_plates': plates, 'locked': locked, 'game_source': source == 'game', 'ally_code': code,
-            'relic_mode': relic_mode, 'dry_run': dry_run, 'deep_search': deep_search, 'thresholds': thresholds or {}, 'turn_order': turn_order}
+            'relic_mode': relic_mode, 'dry_run': dry_run, 'deep_search': deep_search, 'thresholds': thresholds or {}, 'turn_order': turn_order,
+            'optimizer_engine': user.get('optimizer_engine', 'server')}
     if project is not None:
         data.update(project=project, project_id=project_id)
     try:
@@ -237,9 +257,10 @@ async def _calculate(token, user, plates, code, source, raw_csv, locked, force_r
                                              user['tier'], code, optimizer_read=True, **personal)
             snap = await game_mod_actions.snapshot(user, code, read_only=True, **personal)
             mods = snap['mods']
-            data.update(fingerprint=snap['fingerprint'], connection=snap['connection'])
+            data.update(fingerprint=snap['fingerprint'], connection=snap['connection'], snapshot_credits=snap.get('credits'))
         else:
             mods = mod_optimizer.parse_mods_csv(raw_csv)
+        plans.calculation_stage(token, 2)
         comlink = _get_comlink()
         calc = await stat_forecast.get_stat_calc(comlink)
         if user.get('bot_profile') == 'prod' or user.get('optimizer_engine') == 'browser':
@@ -257,6 +278,7 @@ async def _calculate(token, user, plates, code, source, raw_csv, locked, force_r
             data['browser_engine'] = True
             plans.finish(token, 'browser', data)
             return
+        plans.calculation_stage(token, 3)
         results, passed, optimal, donors = await mod_optimizer_v2.optimize(
             comlink, calc, plates, code, mods, user['guild_id'], locked, force_refresh,
             units_override=snap['roster'] if source == 'game' else None, relic_mode=relic_mode,
@@ -264,6 +286,7 @@ async def _calculate(token, user, plates, code, source, raw_csv, locked, force_r
             **({'deep_search': True} if deep_search else {}),
             **({'thresholds': thresholds} if thresholds else {}),
             **({'turn_order': turn_order} if turn_order else {}))
+        plans.calculation_stage(token, 4)
         _enrich_results(results)
         _preview_moves(results, mods)
         for donor in donors:
@@ -273,9 +296,8 @@ async def _calculate(token, user, plates, code, source, raw_csv, locked, force_r
                 r['current_fmt'] = _fmt_stat(r['current'], r['stat_name'])
                 r['label'] = STAT_LABEL_SHORT.get(r['stat_name'], r['stat_name'])
         if source == 'game':
-            # Exact plan validation before ever showing an Apply button.
-            ops = game_mod_actions.operations(mods, results, set(locked))
-            data['operation_count'] = len(ops)
+            data['results'] = results
+            _transfer_preview(data, mods, data.pop('snapshot_credits'))
         if plans.requirements_fingerprint(plates, user['guild_id']) != data['requirements_fingerprint']:
             raise ValueError('Требования плейтов изменились во время расчёта. Запустите новый Dry run.')
         data.update(results=results, plates_passed=passed, plates_total=1 if project is not None else len({p for r in results for p in r['plates']} & set(plates)),
@@ -307,17 +329,19 @@ async def _apply(token, user, code, data):
         def save(updated):
             plans.finish(token, 'applying', updated, expected='applying')
         await game_mod_actions.apply(user, code, data, save)
-        plans.finish(token, 'complete', data, 'Расстановка применена и проверена по данным игры.', expected='applying')
+        message = ('Доступные модули восстановлены. Слоты отсутствующих модулей оставлены пустыми.'
+                   if data.get('missing_mods') else 'Расстановка применена и проверена по данным игры.')
+        plans.finish(token, 'complete', data, message, expected='applying')
     except asyncio.CancelledError:
-        plans.finish(token, 'partial', data, 'Применение прервано. Проверьте фактическую расстановку перед новым расчётом.', expected='applying')
+        plans.finish(token, 'partial', data, 'Применение прервано перезапуском сервиса.', expected='applying')
         raise
     except game_account.ConnectionRequired as error:
         data['connection_action'] = 'login' if isinstance(error, game_account.SessionExpired) else 'link'
-        partial = bool(data.get('in_flight') or data.get('completed_steps'))
-        plans.finish(token, 'partial' if partial else 'error', data, expected='applying')
+        plans.finish(token, 'partial', data, str(error), expected='applying')
     except Exception as error:
-        message = str(error) if isinstance(error, ValueError) else 'Связь с игрой прервалась. Проверьте фактическую расстановку; автоматического повтора нет.'
-        plans.finish(token, 'partial' if data.get('in_flight') or data.get('completed_steps') else 'error', data, message, expected='applying')
+        message = str(error) if isinstance(error, ValueError) else 'Связь с игрой прервалась.'
+        state = 'partial' if data.get('in_flight') or data.get('completed_steps') else 'error'
+        plans.finish(token, state, data, message, expected='applying')
 
 
 @router.get("", response_class=HTMLResponse)
@@ -430,7 +454,8 @@ async def browser_result(request: Request, user: dict = Depends(require_optimize
                            current_fmt=_fmt_stat(row['current'], row['stat_name']),
                            label=STAT_LABEL_SHORT.get(row['stat_name'], row['stat_name']))
         if data.get('game_source'):
-            data['operation_count'] = len(game_mod_actions.operations(prepared['mods'], results, set(data['locked'])))
+            data['results'] = results
+            _transfer_preview(data, prepared['mods'], data.pop('snapshot_credits', None))
         with personal_plates.scope(user):
             current = await asyncio.to_thread(plans.requirements_fingerprint, data['selected_plates'], user['guild_id'])
         if current != data['requirements_fingerprint']:
@@ -445,13 +470,17 @@ async def browser_result(request: Request, user: dict = Depends(require_optimize
 
 
 @loadouts_router.get("", response_class=HTMLResponse)
-async def loadouts_form(request: Request, plan: str = '', ally_code: str = '', user: dict = Depends(require_loadouts_access)):
+async def loadouts_form(request: Request, plan: str = '', ally_code: str = '', create: bool = False,
+                         user: dict = Depends(require_loadouts_access)):
     context = _optimizer_context(user, plan, ally_code)
     if plan and not _is_loadout(context['plan']):
         return RedirectResponse('/mod-optimizer?plan=' + context['plan']['id'], status_code=303)
     context['loadouts_page'] = True
+    context['loadout_create'] = create and not plan
     context['alt_error'] = request.query_params.get('alt_error')
     context['alt_added'] = request.query_params.get('alt_added')
+    context['loadout_notice'] = {'updated': 'Подборка обновлена.',
+                                 'deleted': 'Подборка удалена.'}.get(request.query_params.get('loadout'))
     return _render(request, context)
 
 
@@ -485,6 +514,8 @@ def _optimizer_context(user, plan='', ally_code=''):
         except ValueError:
             raise HTTPException(404, 'План не найден.') from None
         context.update(job['data'])
+        if unit := (job['data'].get('in_flight') or {}).get('unit'):
+            context['moving_name'] = database.get_game_unit_names([unit]).get(unit, unit)
         context['can_apply'] = can_apply(user)
         context['deep_search'] = job['data'].get('deep_search', False)
         context['dry_run'] = bool(job['data'].get('dry_run', True)) or not (can_apply_loadout if job['data'].get('preset_restore') else can_apply)(user)
@@ -533,7 +564,7 @@ async def optimizer_save(request: Request, plan: str = Form(), csrf: str = Form(
     owner, guild_id = user['discord_id'], user['guild_id']
     try:
         job = plans.get(plan, owner, guild_id)
-        if _is_loadout(job):
+        if _is_loadout(job) or job['data'].get('resume_preview'):
             raise ValueError('Выберите готовый результат оптимизатора.')
         game_account.select_personal_account(str(owner), guild_id, job['ally_code'])
         plans.save_result(plan, owner, guild_id, name.strip())
@@ -550,6 +581,68 @@ def _external_account(owner, guild_id, code):
     return {}
 
 
+def _owned_loadout(user, token):
+    try:
+        preset = plans.get(token, user['discord_id'], user['guild_id'])
+        if preset['state'] == 'saved':
+            game_account.select_personal_account(str(user['discord_id']), user['guild_id'],
+                                                 ally_code=preset['ally_code'])
+            return preset
+    except (ValueError, game_account.AccountError):
+        pass
+    raise HTTPException(404, 'Подборка не найдена.')
+
+
+@loadouts_router.post('/delete')
+async def loadout_delete(request: Request, plan: str = Form(), csrf: str = Form(),
+                         user: dict = Depends(require_loadouts_access)):
+    _csrf(request, csrf)
+    preset = _owned_loadout(user, plan)
+    removed = plans.delete_saved(plan, user['discord_id'], user['guild_id'], preset['ally_code'])
+    if not removed:
+        raise HTTPException(404, 'Подборка не найдена.')
+    return RedirectResponse('/mod-loadouts?' + urlencode({'ally_code': preset['ally_code'], 'loadout': 'deleted'}),
+                            status_code=303)
+
+
+@loadouts_router.post('/update')
+async def loadout_update(request: Request, plan: str = Form(), csrf: str = Form(),
+                         reconnect: bool = Form(default=False), user: dict = Depends(require_loadouts_access)):
+    _csrf(request, csrf)
+    preset = _owned_loadout(user, plan)
+    owner, guild_id, code = str(user['discord_id']), user['guild_id'], preset['ally_code']
+    saved = preset['data']
+    personal = _external_account(owner, guild_id, code)
+    try:
+        if reconnect:
+            await game_account.reconnect(owner, guild_id, user['bot_profile'], user['tier'], code,
+                                         optimizer_read=True, **personal)
+        snapshot = await game_mod_actions.snapshot(user, code, read_only=True, **personal)
+        equipped = {mod['equipped_to'] for mod in snapshot['mods'] if mod.get('equipped_to')}
+        live_units = set(dict(_characters(code, {*snapshot['unit_ids'], *equipped})))
+        if preset['kind'] == 'baseline':
+            scope = saved.get('preset_scope') or 'selected'
+            targets = plans.baseline_units(saved)
+        else:
+            scope = 'selected'
+            targets = {row['base_id'] for row in saved.get('results', []) if row.get('owned')}
+        if scope == 'all':
+            targets = live_units
+        if not targets or not targets <= live_units:
+            raise ValueError('В игре отсутствуют персонажи из подборки. Подборка сохранена без изменений.')
+        mods = [mod for mod in snapshot['mods'] if scope == 'all' or mod.get('equipped_to') in targets]
+        plans.replace_saved(preset, [{**mod, 'equipped_to': mod.get('equipped_to') or '',
+                                      'summary': _mod_summary(mod)} for mod in mods],
+                            units=sorted(targets), scope=scope)
+    except (ValueError, game_account.AccountError) as error:
+        context = _optimizer_context(user, plan)
+        context.update(loadouts_page=True, loadout_update_error=str(error),
+                       loadout_reconnect=isinstance(error, game_account.SessionExpired) and not reconnect)
+        return _render(request, context)
+    return RedirectResponse('/mod-loadouts?' + urlencode({'plan': plan, 'loadout': 'updated'}) + '#mo-saved',
+                            status_code=303)
+
+
 @router.post('/baseline', include_in_schema=False)
 @loadouts_router.post('/baseline')
 async def optimizer_baseline(request: Request, ally_code: str = Form(), csrf: str = Form(),
@@ -559,14 +652,16 @@ async def optimizer_baseline(request: Request, ally_code: str = Form(), csrf: st
                              user: dict = Depends(require_loadouts_access)):
     _csrf(request, csrf)
     owner, guild_id = user['discord_id'], user['guild_id']
-    code = ally_code
     scope = scope or ('selected' if characters else 'all')
     selected = set(characters)
     try:
         code = game_account.select_personal_account(str(owner), guild_id, ally_code)
+    except game_account.AccountError as error:
+        raise HTTPException(409, str(error)) from None
+    try:
         personal = _external_account(owner, guild_id, code)
         if scope not in ('all', 'selected') or action not in ('save', 'refresh'):
-            raise ValueError('Выберите действие и состав раскладки.')
+            raise HTTPException(409, 'Выберите действие и состав подборки.')
         if action == 'save' and scope == 'selected' and not selected:
             raise ValueError('Выберите хотя бы одного персонажа.')
         if reconnect:
@@ -583,7 +678,7 @@ async def optimizer_baseline(request: Request, ally_code: str = Form(), csrf: st
                            baseline_notice='Список персонажей обновлён из игры.')
             return _render(request, context)
         if scope == 'selected' and selected - units:
-            raise ValueError('Некоторые персонажи недоступны. Обновите страницу.')
+            raise ValueError('Состав изменился. Обновите список из игры и проверьте выбор.')
         targets = selected if scope == 'selected' else units
         mods = [{**mod, 'equipped_to': mod.get('equipped_to') or '', 'summary': _mod_summary(mod)}
                 for mod in snap['mods'] if scope == 'all' or mod.get('equipped_to') in targets]
@@ -594,7 +689,9 @@ async def optimizer_baseline(request: Request, ally_code: str = Form(), csrf: st
                        baseline_retry=True)
         return _render(request, context)
     except (ValueError, game_account.AccountError) as error:
-        raise HTTPException(409, str(error)) from None
+        context = _baseline_context(user, code, name, selected, scope, action)
+        context['baseline_error'] = str(error)
+        return _render(request, context, status_code=409)
     return RedirectResponse('/mod-loadouts?plan=' + token, status_code=303)
 
 
@@ -612,7 +709,7 @@ def _baseline_context(user, code, name, selected, scope, action):
         saved_items=plans.saved(user['discord_id'], guild_id, code),
         locked=plans.get_locks(user['discord_id'], guild_id, code), game_connected=True,
         baseline_name=name, baseline_characters=selected, baseline_scope=scope, baseline_action=action,
-        loadouts_page=True,
+        loadouts_page=True, loadout_create=True,
         login_warning=game_account.LOGIN_WARNING,
     )
     return context
@@ -647,20 +744,13 @@ async def optimizer_restore(request: Request, plan: str = Form(), csrf: str = Fo
             await game_account.reconnect(str(owner), guild_id, user['bot_profile'], user['tier'],
                                          code, optimizer_read=True, **personal)
         snap = await game_mod_actions.snapshot(user, code, read_only=True, **personal)
-        results = plans.restore_results(data, snap, selected=set(characters) if scope == 'selected' else None)
+        results, missing = plans.restore_results(data, snap, selected=set(characters) if scope == 'selected' else None)
         locked = plans.get_locks(owner, guild_id, code)
-        moves = game_mod_actions.operations(snap['mods'], results, set(locked))
-        targets = {result['base_id'] for result in results}
-        names = database.get_game_unit_names(sorted({op['unit'] for op in moves}))
-        by_id = {mod['id']: mod for mod in snap['mods']}
         preview = {'results': results, 'preset_restore': True, 'preset_name': data.get('preset_name'),
                    'external_account': bool(personal),
                    'saved_preset_id': plan, 'game_source': True, 'dry_run': not mutable, 'fingerprint': snap['fingerprint'],
-                   'connection': snap['connection'], 'locked': locked, 'operation_count': len(moves),
-                   'restore_moves': [{'name': names.get(op['unit'], op['unit']), 'remove': bool(op['remove']),
-                                      'donor': op['unit'] not in targets,
-                                      'mods': [_mod_summary(by_id[mid]) for mid in op['remove'] + op['equip']]}
-                                     for op in moves]}
+                   'connection': snap['connection'], 'locked': locked, 'missing_mods': missing}
+        _transfer_preview(preview, snap['mods'], snap.get('credits'), details=True)
         token = plans.create(owner, guild_id, code, preview)
         plans.finish(token, 'ready', preview)
     except game_account.ConnectionRequired as error:
@@ -691,6 +781,59 @@ async def optimizer_restore(request: Request, plan: str = Form(), csrf: str = Fo
         response.status_code = 409
         return response
     return RedirectResponse('/mod-loadouts?plan=' + token, status_code=303)
+
+
+@router.post('/continue')
+@loadouts_router.post('/continue')
+async def optimizer_continue(request: Request, plan: str = Form(), csrf: str = Form(),
+                             reconnect: bool = Form(default=False), user: dict = Depends(require_loadouts_access)):
+    _csrf(request, csrf)
+    owner, guild_id = str(user['discord_id']), user['guild_id']
+    loadout_route = request.url.path == '/mod-loadouts/continue'
+    path = '/mod-loadouts' if loadout_route else '/mod-optimizer'
+    if not (can_apply_loadout if loadout_route else can_apply)(user):
+        raise HTTPException(403, 'Применение в игре недоступно.')
+    try:
+        job = plans.get(plan, owner, guild_id)
+        data = job['data']
+        if bool(data.get('preset_restore')) != loadout_route:
+            raise HTTPException(404)
+        if (not data.get('game_source') or data.get('dry_run', True) or not data.get('results')
+                or job['state'] not in ('partial', 'error', 'ready')):
+            raise ValueError('Для этого плана обновление проверки недоступно.')
+        if not loadout_route:
+            with personal_plates.scope(user):
+                current = plans.requirements_fingerprint(data['selected_plates'], guild_id)
+            if current != data.get('requirements_fingerprint'):
+                raise ValueError('Требования изменились. Запустите новый подбор.')
+        game_account.require_mod_actions(owner, guild_id, user['bot_profile'], user['tier'])
+        code = game_account.select_personal_account(owner, guild_id, job['ally_code'])
+        personal = _external_account(owner, guild_id, code)
+        if reconnect:
+            await game_account.reconnect(owner, guild_id, user['bot_profile'], user['tier'], code,
+                                         optimizer_read=True, **personal)
+        snap = await game_mod_actions.snapshot(user, code, read_only=True, **personal)
+        results, missing = plans.restore_results(data, snap)
+        preview = {key: data[key] for key in ('preset_restore', 'preset_name', 'saved_preset_id',
+                                              'requirements_fingerprint', 'selected_plates') if key in data}
+        preview.update(results=results, missing_mods=missing, locked=plans.get_locks(owner, guild_id, code),
+                       connection=snap['connection'], fingerprint=snap['fingerprint'], external_account=bool(personal),
+                       game_source=True, dry_run=False, resume_preview=True)
+        _transfer_preview(preview, snap['mods'], snap.get('credits'), details=True)
+        token = plans.create(owner, guild_id, code, preview)
+        plans.finish(token, 'ready', preview)
+    except game_account.ConnectionRequired as error:
+        context = _optimizer_context(user, plan)
+        context.update(loadouts_page=loadout_route, error=str(error),
+                       connection_action='login' if isinstance(error, game_account.SessionExpired) else 'link')
+        return _render(request, context)
+    except ValueError as error:
+        context = _optimizer_context(user, plan)
+        context.update(loadouts_page=loadout_route, error=str(error))
+        response = _render(request, context)
+        response.status_code = 409
+        return response
+    return RedirectResponse(path + '?plan=' + token, status_code=303)
 
 
 @router.post("", response_class=HTMLResponse)
@@ -782,6 +925,7 @@ async def optimizer_run(
                 if key in thresholds and thresholds[key] != value:
                     raise ValueError('Для одного требования указаны разные значения.')
                 thresholds[key] = value
+        context.update(thresholds=thresholds, optimizer_engine=engine)
         locked = sorted(set(locked))
         if not set(locked) <= {base for base, _ in context['characters']}:
             raise ValueError('Список заблокированных персонажей устарел. Обновите страницу.')
@@ -828,6 +972,10 @@ async def optimizer_apply(request: Request, plan: str = Form(), csrf: str = Form
         raise HTTPException(400, 'Подтвердите применение показанных перестановок.')
     try:
         job = plans.get(plan, user['discord_id'], user['guild_id'])
+        if loadout_route and not job['data'].get('preset_restore'):
+            raise HTTPException(404)
+        if (job['data'].get('transfer') or {}).get('errors'):
+            raise ValueError('Обновите проверку склада и кредитов перед применением.')
         if user['bot_profile'] == 'prod' and not job['data'].get('preset_restore'):
             raise HTTPException(404)
         game_account.require_mod_actions(str(user['discord_id']), user['guild_id'], user['bot_profile'], user['tier'])

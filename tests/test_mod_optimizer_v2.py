@@ -381,7 +381,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             health = next(r for r in result['passed'] if r['stat_name'] == 'Health')
             self.assertEqual((health['before'], health['now'], health['current']), (r1, r1, r7))
             self.assertFalse(health['now_ok'])
-            self.assertEqual(actions.operations([], results, set()), [])
+            self.assertEqual(actions.plan_operations([], results, set(), None)[0], [])
             _, current_passed, _, _ = await engine.optimize(None, real_calc, ['P'], '123', [], 1,
                                                           units_override={'VADER': unit}, relic_mode='current')
             self.assertEqual(current_passed, [])
@@ -410,20 +410,115 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ApplicationTests(unittest.IsolatedAsyncioTestCase):
-    def test_swap_cycles_are_removed_before_equipping_and_donors_included(self):
+    def test_waits_for_both_donors_before_equipping_one_character(self):
+        first = mod('first', owner='A')
+        second = mod('second', owner='B', slot=2)
+        mods = [first, second, *(mod(f'bank-{i}') for i in range(498))]
+        results = [{'owned': True, 'base_id': 'C', 'used_mods': [first, second]}]
+
+        ops, estimate = actions.plan_operations(mods, results, set(), 10_000)
+
+        self.assertEqual(len(ops), 3)
+        self.assertEqual(ops[-1], {'unit': 'C', 'remove': [], 'equip': ['first', 'second']})
+        self.assertEqual((estimate['peak'], estimate['final'], estimate['errors']), (500, 498, []))
+
+    def test_swap_cycle_fits_with_one_slot_and_batches_replacement(self):
         mods = [mod('a', owner='A'), mod('b', owner='B')]
         results = [{'owned': True, 'base_id': 'A', 'used_mods': [mods[1]]},
                    {'owned': True, 'base_id': 'B', 'used_mods': [mods[0]]}]
-        ops = actions.operations(mods, results, set())
-        self.assertEqual([bool(op['remove']) for op in ops], [True, True, False, False])
+        mods.extend(mod(f'bank-{i}') for i in range(499))
+        ops, estimate = actions.plan_operations(mods, results, set(), 20_000)
+        self.assertEqual(ops, [
+            {'unit': 'A', 'remove': ['a'], 'equip': []},
+            {'unit': 'B', 'remove': ['b'], 'equip': ['a']},
+            {'unit': 'A', 'remove': [], 'equip': ['b']},
+        ])
+        self.assertEqual((estimate['used'], estimate['peak'], estimate['final']), (499, 500, 499))
+        self.assertEqual(estimate['cost'], 9500)
+        self.assertFalse(estimate['errors'])
+        ops, estimate = actions.plan_operations([*mods, mod('bank-499')], results, set(), 20_000)
+        self.assertFalse(ops)
+        self.assertIn('промежуточной перестановки', estimate['errors'][0])
         with self.assertRaises(ga.AccountError):
-            actions.operations(mods, results, {'B'})
+            actions.plan_operations(mods, results, {'B'}, 20_000)
+
+    def test_independent_cycles_finish_before_a_transfer_that_fills_last_slot(self):
+        mods = [mod('a', owner='A'), mod('b', owner='B'), mod('c', owner='C'),
+                mod('d', owner='D'), mod('e', owner='E'), mod('f', owner='F')]
+        results = [{'owned': True, 'base_id': base, 'used_mods': [mods[index]]}
+                   for base, index in [('B', 0), ('C', 3), ('D', 2), ('E', 5), ('F', 4)]]
+        mods.extend(mod(f'bank-{i}') for i in range(499))
+        ops, estimate = actions.plan_operations(mods, results, set(), 50_000)
+        self.assertEqual(len(ops), 8)
+        self.assertEqual(ops[-2:], [
+            {'unit': 'A', 'remove': ['a'], 'equip': []},
+            {'unit': 'B', 'remove': ['b'], 'equip': ['a']},
+        ])
+        self.assertEqual((estimate['peak'], estimate['final'], estimate['errors']), (500, 500, []))
+
+    def test_combines_removal_and_equip_on_different_slots_of_one_character(self):
+        incoming = mod('incoming')
+        outgoing = mod('outgoing', owner='A', slot=2)
+        results = [{'owned': True, 'base_id': 'A', 'used_mods': [incoming]},
+                   {'owned': True, 'base_id': 'B', 'used_mods': [outgoing]}]
+        ops, estimate = actions.plan_operations([incoming, outgoing], results, set(), 10_000)
+        self.assertEqual(ops, [
+            {'unit': 'A', 'remove': ['outgoing'], 'equip': ['incoming']},
+            {'unit': 'B', 'remove': [], 'equip': ['outgoing']},
+        ])
+        self.assertEqual((estimate['used'], estimate['peak'], estimate['final']), (1, 1, 0))
+
+    def test_full_storage_can_replace_bank_mod_or_free_space(self):
+        mods = [mod('old', owner='A'), mod('one'), mod('two', slot=2)]
+        mods.extend(mod(f'bank-{i}') for i in range(498))
+        results = [{'owned': True, 'base_id': 'A', 'used_mods': mods[1:3]}]
+        ops, estimate = actions.plan_operations(mods, results, set(), 4750)
+        self.assertEqual(ops, [{'unit': 'A', 'remove': ['old'], 'equip': ['one', 'two']}])
+        self.assertEqual((estimate['used'], estimate['peak'], estimate['final']), (500, 500, 499))
+        self.assertFalse(estimate['errors'])
+
+    def test_growing_chain_starts_with_first_donor_even_when_it_sorts_last(self):
+        mods = [mod('c', owner='C'), mod('b', owner='B'), mod('a', owner='A')]
+        results = [{'owned': True, 'base_id': 'B', 'used_mods': [mods[0]]},
+                   {'owned': True, 'base_id': 'A', 'used_mods': [mods[1]]}]
+        mods.extend(mod(f'bank-{i}') for i in range(499))
+        ops, estimate = actions.plan_operations(mods, results, set(), 20_000)
+        self.assertEqual(ops, [
+            {'unit': 'C', 'remove': ['c'], 'equip': []},
+            {'unit': 'B', 'remove': ['b'], 'equip': ['c']},
+            {'unit': 'A', 'remove': ['a'], 'equip': ['b']},
+        ])
+        self.assertEqual((estimate['peak'], estimate['final'], estimate['errors']), (500, 500, []))
+
+    def test_capacity_and_credit_failures_include_amounts(self):
+        old = mod('old', owner='A', rarity=6)
+        mods = [old, *(mod(f'bank-{i}') for i in range(500))]
+        results = [{'owned': True, 'base_id': 'A', 'used_mods': []}]
+        ops, estimate = actions.plan_operations(mods, results, set(), 100)
+        self.assertFalse(ops)
+        self.assertEqual(estimate['final'], 501)
+        self.assertIn('501', estimate['errors'][0])
+        self.assertIn('7 900', estimate['errors'][1])
+
+    def test_character_credit_balance_excludes_other_currency_and_bonus(self):
+        def currency(kind, *rows):
+            return (9, 2, ga.pack([(1, 0, kind), *rows]))
+        self.assertIsNone(actions.credit_balance([currency(2, (2, 0, 1000))]))
+        self.assertEqual(actions.credit_balance([currency(2, (2, 0, 1000)), currency(1, (2, 0, 12), (3, 0, 80))]), 12)
+        self.assertEqual(actions.credit_balance([currency(1)]), 0)
 
     def test_locked_mod_cannot_be_displaced(self):
         old = mod('old', owner='A', locked=True)
         new = mod('new')
         with self.assertRaises(ga.AccountError):
-            actions.operations([old, new], [{'owned': True, 'base_id': 'A', 'used_mods': [new]}], set())
+            actions.plan_operations([old, new], [{'owned': True, 'base_id': 'A', 'used_mods': [new]}], set(), 20_000)
+
+    def test_checks_slots_from_live_inventory_across_rows(self):
+        mods = [mod('a'), mod('b')]
+        results = [{'owned': True, 'base_id': 'A', 'used_mods': [mods[0]]},
+                   {'owned': True, 'base_id': 'A', 'used_mods': [{**mods[1], 'slot_id': 2}]}]
+        with self.assertRaisesRegex(ga.AccountError, 'в один слот'):
+            actions.plan_operations(mods, results, set(), 20_000)
 
     def test_request_uses_instance_id_and_only_fixed_mod_rpc(self):
         raw = ga.pack([(4, 2, b'PlayerRpc'), (5, 2, b'GetInitialData'), (6, 2, b''), (7, 2, b'player'), (8, 2, b'token')])
@@ -441,22 +536,32 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         transport.assert_not_awaited()
 
     async def test_success_and_unverified_response_stop_without_retry(self):
-        initial = [mod('a', owner='A'), mod('b')]
-        progress = {'A': 'p'}
-        def snap(mods):
+        initial = [mod('a', owner='A')]
+        progress = {'A': 'p', 'B': 'p'}
+        def snap(mods, credits=10_000):
             return {'mods': copy.deepcopy(mods), 'progress': progress, 'connection': 'c',
-                    'fingerprint': plans.fingerprint(mods, progress)}
+                    'fingerprint': plans.fingerprint(mods, progress), 'credits': credits}
         removed = copy.deepcopy(initial)
         removed[0]['equipped_to'] = None
         equipped = copy.deepcopy(removed)
-        equipped[1]['equipped_to'] = 'A'
+        equipped[0]['equipped_to'] = 'B'
         data = {'connection': 'c', 'fingerprint': plans.fingerprint(initial, progress), 'locked': [],
-                'results': [{'owned': True, 'base_id': 'A', 'used_mods': [initial[1]]}]}
-        with patch.object(actions, 'snapshot', AsyncMock(side_effect=[snap(initial), snap(removed), snap(removed), snap(equipped)])), \
+                'results': [{'owned': True, 'base_id': 'B', 'used_mods': initial}]}
+        with patch.object(actions, 'snapshot', AsyncMock(side_effect=[snap(initial), snap(removed), snap(equipped)])) as snapshot, \
                 patch.object(actions, 'request', return_value=b'fixed'), patch.object(ga, '_read_payload', AsyncMock()) as transport:
             result = await actions.apply({}, '123', copy.deepcopy(data), lambda _: None)
         self.assertTrue(result['verified'])
         self.assertEqual(transport.await_count, 2)
+        self.assertEqual(snapshot.await_count, 3)
+        shared_client = snapshot.await_args.kwargs['client']
+        self.assertTrue(all(call.kwargs['client'] is shared_client
+                            for call in snapshot.await_args_list + transport.await_args_list))
+        with patch.object(actions, 'snapshot', AsyncMock(return_value=snap(initial, credits=4749))), \
+                patch.object(actions, 'request') as request, patch.object(ga, '_read_payload', AsyncMock()) as transport:
+            with self.assertRaisesRegex(ga.AccountError, 'Не хватает кредитов'):
+                await actions.apply({}, '123', copy.deepcopy(data), lambda _: None)
+        request.assert_not_called()
+        transport.assert_not_awaited()
         with patch.object(actions, 'snapshot', AsyncMock(side_effect=[snap(initial), snap(initial)])), \
                 patch.object(actions, 'request', return_value=b'fixed'), patch.object(ga, '_read_payload', AsyncMock()) as transport:
             bad = copy.deepcopy(data)

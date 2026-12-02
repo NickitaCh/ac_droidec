@@ -2,13 +2,37 @@
 {% block title %}{{ 'Подборки модулей' if loadouts_page else 'Оптимизатор модулей' }} — AC Droidec{% endblock %}
 {% block main_class %}wide{% endblock %}
 {% block content %}
-<link rel="stylesheet" href="/static/mod_optimizer.css?v=20261120farm">
-{% macro preset_picker(rows, counts=none, selected=(), scope='all', partial_label='Выбранные персонажи') %}
+<link rel="stylesheet" href="/static/mod_optimizer.css?v=20261130loadouts2">
+{% set transfer_path = '/mod-loadouts' if loadouts_page else '/mod-optimizer' %}
+{% macro count(n) %}{{ '{:,}'.format(n)|replace(',', ' ') if n is not none else '—' }}{% endmacro %}
+{% macro transfer_check(info, steps) %}
+<dl class="mo-transfer-metrics">
+    <div><dt>Склад сейчас</dt><dd>{{ info.used }} / {{ info.limit }}</dd></div>
+    <div><dt>Максимум на складе</dt><dd>{{ count(info.peak) }}{% if info.peak is not none %} / {{ info.limit }}{% endif %}</dd><dd class="mo-transfer-note">После переноса {{ info.final }}</dd></div>
+    <div><dt>Расход кредитов</dt><dd>{{ count(info.cost) }}</dd><dd class="mo-transfer-note">Баланс {{ count(info.credits) }}</dd></div>
+    <div><dt>Модулей к переносу</dt><dd>{{ info.modules }}</dd>{% if info.peak is not none %}<dd class="mo-transfer-note">Операций {{ steps }}</dd>{% endif %}</div>
+</dl>
+{% if info.errors %}<ul class="mo-transfer-errors" aria-label="Что мешает переносу">
+    {% for issue in info.errors %}<li>{{ issue }}</li>{% endfor %}
+</ul>{% endif %}
+{% endmacro %}
+{% macro refresh_transfer(label) %}
+<form class="mo-transfer-action" method="post" action="{{ transfer_path }}/continue">
+    <input type="hidden" name="csrf" value="{{ game_csrf }}">
+    <input type="hidden" name="plan" value="{{ plan.id }}">
+    {% if connection_action == 'login' %}
+    <p class="muted">{{ login_warning }}</p>
+    <button type="submit" name="reconnect" value="true">Войти в игру и проверить остаток</button>
+    {% elif connection_action == 'link' %}<a class="button" href="{{ link_path }}">Подключить EA</a>
+    {% else %}<button type="submit">{{ label }}</button>{% endif %}
+</form>
+{% endmacro %}
+{% macro preset_picker(rows, counts=none, selected=(), scope='all', all_label='Все персонажи') %}
 <fieldset class="mo-preset-picker" data-preset-picker>
-    <legend>Состав раскладки</legend>
+    <legend>Персонажи</legend>
     <div class="mo-preset-controls">
-        <label class="checkbox"><input type="radio" name="scope" value="all" {% if scope == 'all' %}checked{% endif %}>Все персонажи</label>
-        <label class="checkbox"><input type="radio" name="scope" value="selected" {% if scope == 'selected' %}checked{% endif %}>{{ partial_label }}</label>
+        <label class="checkbox"><input type="radio" name="scope" value="all" {% if scope == 'all' %}checked{% endif %}>{{ all_label }}</label>
+        <label class="checkbox"><input type="radio" name="scope" value="selected" {% if scope == 'selected' %}checked{% endif %}>Выбрать персонажей</label>
     </div>
     <div data-preset-selection>
         {% if rows %}
@@ -40,53 +64,152 @@
 </fieldset>
 {% endmacro %}
 <div class="mo-workspace">
+{% set account_query = ('?ally_code=' ~ self_ally_code) if self_ally_code else '' %}
+{% set new_loadout_url = '/mod-loadouts?create=1' ~ (('&ally_code=' ~ self_ally_code) if self_ally_code else '') %}
+{% if loadouts_page %}
+<header class="mo-library-header">
+    <nav class="mo-tool-nav" aria-label="Инструменты модулей">
+        <a href="/mod-loadouts{{ account_query }}" aria-current="page">Подборки</a>
+        {% if user.bot_profile == 'test' %}<a href="/personal-plates">Личные плейты</a>{% endif %}
+        <a href="/mod-optimizer{{ account_query }}">Оптимизатор</a>
+    </nav>
+    <div class="mo-library-title">
+        <h1>{{ 'Новая подборка' if loadout_create else 'Подборки модулей' }}</h1>
+        {% if loadout_create %}<a href="/mod-loadouts{{ account_query }}">Все подборки</a>
+        {% elif self_ally_code %}<a class="button" href="{{ new_loadout_url }}">Создать подборку</a>{% endif %}
+    </div>
+</header>
+{% else %}
+<nav class="mo-tool-nav pp-tool-nav" aria-label="Инструменты модулей">
+    <a id="mo-presets" href="/mod-loadouts{{ account_query }}">Подборки</a>
+    {% if user.bot_profile == 'test' %}<a href="/personal-plates">Личные плейты</a>{% endif %}
+    <a href="/mod-optimizer{{ account_query }}" aria-current="page">Оптимизатор</a>
+</nav>
 <section class="page-hero"><div class="page-hero-top"><div>
-    <p class="page-hero-eyebrow">Модули и статы</p>
-    {% if loadouts_page %}<h1>Подборки модулей</h1>
-    <p class="page-hero-lead">Сохраняйте текущие сборки персонажей и возвращайтесь к ним после ремода.</p>
-    {% else %}<h1>Оптимизатор модулей</h1>
-    <p class="page-hero-lead">Сборки по плейтам из всех модулей аккаунта.</p>{% endif %}
+    <h1>Оптимизатор модулей</h1>
 </div></div></section>
 <nav class="mo-section-nav" aria-label="Модули">
-    {% if loadouts_page %}
-    <a href="/mod-loadouts{% if self_ally_code %}?ally_code={{ self_ally_code }}{% endif %}">Все подборки</a>
-    <a href="/mod-optimizer{% if self_ally_code %}?ally_code={{ self_ally_code }}{% endif %}">Оптимизатор</a>
-    {% else %}
     <a href="#mo-settings">Параметры</a>{% if results is not none %}<a href="#mo-results">Результат и статы</a>{% endif %}
-    <a id="mo-presets" href="/mod-loadouts{% if self_ally_code %}?ally_code={{ self_ally_code }}{% endif %}">Подборки модулей</a>
-    {% endif %}
 </nav>
-{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% endif %}
+{% if error and not (plan and plan.state == 'partial') %}<p class="error" role="alert">{{ error }}</p>{% endif %}
 {% if plan and plan.state == 'browser' %}
 <div class="panel" id="mo-browser" data-plan="{{ plan.id }}" data-csrf="{{ game_csrf }}" role="status">
     <h2>Подбор модулей</h2>
-    <p data-browser-status>Подготавливаю расчёт…</p>
-    <progress aria-label="Подбор модулей"></progress>
+    <p data-browser-status>Этап 2 из 4. Подготавливаю вычислитель…</p>
+    <progress aria-label="Завершённые этапы подбора" max="4" value="1"></progress>
     <p>Держите вкладку открытой до завершения подбора.</p>
     <button type="button" data-browser-cancel>Отменить подбор</button>
 </div>
-<script src="/static/mod_optimizer_browser.js?v=20261125projects" defer></script>
-{% elif plan and plan.state in ('running', 'applying') %}
+<script src="/static/mod_optimizer_browser.js?v=20261130feedback" defer></script>
+{% elif plan and plan.state == 'applying' %}
+<section class="panel mo-transfer" aria-labelledby="mo-transfer-heading">
+    <h2 id="mo-transfer-heading">Установка модулей{% if preset_name %} · {{ preset_name }}{% endif %}</h2>
+    <div class="mo-transfer-status" id="mo-transfer-status">
+    {% set total = operation_count or (in_flight.total if in_flight else 0) %}
+    {% if total %}
+    <p role="status">Проверено в игре: <strong>{{ completed_steps|default(0) }} из {{ total }} шагов</strong></p>
+    <progress aria-label="Проверенные операции" max="{{ total }}" value="{{ completed_steps|default(0) }}"></progress>
+    {% else %}
+    <p role="status">Проверяем модули и кредиты.</p>
+    {% endif %}
+    {% if moving_name %}<p class="mo-transfer-note">Сейчас · {{ moving_name }}{% if in_flight.remove %} · снять {{ in_flight.remove|length }}{% endif %}{% if in_flight.equip %} · надеть {{ in_flight.equip|length }}{% endif %}</p>{% endif %}
+    </div>
+    <p class="mo-transfer-note">Вкладку можно закрыть. Дождитесь окончания, прежде чем менять модули в игре.</p>
+    <p class="mo-transfer-note" id="mo-status-retry" hidden>Статус пока недоступен. Повторим проверку.</p>
+    <a href="{{ transfer_path }}?plan={{ plan.id }}">Обновить статус</a>
+</section>
+<script>
+(() => {
+    const current = document.getElementById('mo-transfer-status');
+    const retry = document.getElementById('mo-status-retry');
+    async function updateStatus() {
+        const html = await fetch(location.href, {cache: 'no-store'})
+            .then(response => response.ok ? response.text() : null)
+            .catch(() => null);
+        retry.hidden = html !== null;
+        if (html === null) {
+            window.setTimeout(updateStatus, 3500);
+            return;
+        }
+        const page = new DOMParser().parseFromString(html, 'text/html');
+        const next = page.getElementById(current.id);
+        if (!next) {
+            location.reload();
+            return;
+        }
+        if (current.innerHTML !== next.innerHTML) current.replaceChildren(...next.childNodes);
+        window.setTimeout(updateStatus, 3500);
+    }
+    window.setTimeout(updateStatus, 3500);
+})();
+</script>
+{% elif plan and plan.state == 'running' %}
 <div class="panel" role="status">
-    <h2>{% if plan.state == 'running' %}Идёт подбор{% else %}Применение расстановки{% endif %}</h2>
-    <p>{% if plan.state == 'running' %}Расчёт может занять несколько минут. Вкладку можно закрыть и вернуться по этой ссылке.{% else %}Каждая операция проверяется по данным игры. Не меняйте модули до завершения.{% endif %}</p>
-    {% if plan.state == 'running' %}<progress aria-label="Подбор модулей"></progress>{% endif %}
-    {% if completed_steps %}<p>Проверено операций: {{ completed_steps }}.</p>{% endif %}
-    {% if in_flight %}<p>Операция {{ in_flight.step }} из {{ in_flight.total }}.</p>{% endif %}
-    <a href="{{ '/mod-loadouts' if loadouts_page else '/mod-optimizer' }}?plan={{ plan.id }}">Обновить статус</a>
+    <h2>Идёт подбор</h2>
+    <p>Расчёт может занять несколько минут. Вкладку можно закрыть и вернуться по этой ссылке.</p>
+    {% set stage = plan.data.calculation_stage|default(1) %}
+    {% set steps = ('Загружаю модули и требования.', 'Подготавливаю данные о персонажах.', 'Подбираю сборки и распределяю модули.', 'Проверяю и сохраняю результат.') %}
+    <p>Этап {{ stage }} из 4. {{ steps[stage - 1] }}</p>
+    <progress aria-label="Завершённые этапы подбора" max="4" value="{{ stage - 1 }}"></progress>
+    <a href="{{ transfer_path }}?plan={{ plan.id }}">Обновить статус</a>
 </div>
 <script>setTimeout(() => location.reload(), 5000);</script>
 {% else %}
-{% if plan and plan.state == 'complete' %}<p role="status">{{ plan.message }}</p>{% endif %}
-{% if plan and plan.state == 'partial' %}
-<div class="panel"><h2>Применение остановлено</h2><p>Проверено операций: {{ completed_steps|default(0) }}. Повторно применить этот план нельзя.</p>
-{% if in_flight %}<p>Последняя отправленная операция: {{ in_flight.step }} из {{ in_flight.total }}. Её результат требует проверки.</p>{% endif %}
-{% if loadouts_page %}<a href="/mod-loadouts?plan={{ saved_preset_id }}#mo-saved">К сохранённой раскладке</a>
-{% else %}<a href="/mod-optimizer?ally_code={{ self_ally_code }}">Начать новый расчёт по текущей расстановке</a>{% endif %}</div>
+{% if plan and (plan.state == 'partial' or (plan.state == 'error' and game_source and results and not dry_run)) %}
+<section class="panel mo-transfer" aria-labelledby="mo-transfer-heading">
+    <h2 id="mo-transfer-heading">Установка остановилась</h2>
+    {% if error and plan.state == 'partial' %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <p>Игра подтвердила <strong>{{ completed_steps|default(0) }}{% if operation_count %} из {{ operation_count }}{% endif %}</strong> шагов.</p>
+    {% if in_flight %}<p>Результат операции {{ in_flight.step }}{% if moving_name %} ({{ moving_name }}){% endif %} ещё не подтверждён.</p>{% endif %}
+    {% if can_apply and not dry_run and results %}
+    <p class="mo-transfer-note">Сайт проверит текущую расстановку в игре и покажет оставшиеся переносы.</p>
+    {{ refresh_transfer('Проверить оставшиеся переносы') }}
+    {% endif %}
+    {% if saved_preset_id %}<a href="/mod-loadouts?plan={{ saved_preset_id }}">К подборке</a>{% endif %}
+</section>
+{% elif plan and (preset_restore or resume_preview) %}
+<section class="panel mo-transfer" id="mo-restore" aria-labelledby="mo-transfer-heading">
+    <h2 id="mo-transfer-heading">{{ 'Модули установлены' if plan.state == 'complete' else ('Оставшиеся переносы' if resume_preview else 'Проверка перед установкой') }}{% if preset_name %} · {{ preset_name }}{% endif %}</h2>
+    {% if plan.state == 'complete' %}<p role="status">{{ plan.message }}</p>
+    {% elif transfer is defined %}{{ transfer_check(transfer, operation_count) }}{% endif %}
+    {% if missing_details %}
+    <details class="mo-transfer-details mo-transfer-missing"{% if missing_details|length <= 5 %} open{% endif %}>
+        <summary>Отсутствующие модули · {{ missing_details|length }}{% if missing_details|length > 5 and plan.state != 'complete' %} · слоты останутся пустыми{% endif %}</summary>
+        {% if plan.state != 'complete' %}<p class="mo-transfer-note">Этих модулей нет в игре. При восстановлении указанные слоты будут пустыми.</p>{% endif %}
+        <ul>{% for row in missing_details %}<li><strong>{{ row.name }}</strong><span>{{ row.summary }}</span></li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+    {% if plan.state == 'ready' %}
+        {% if plan.expired or transfer is not defined or transfer.errors %}
+            {% if plan.expired %}<p>Предпросмотр устарел.</p>{% endif %}
+            {% if can_apply and not dry_run %}{{ refresh_transfer('Обновить проверку') }}{% endif %}
+        {% elif not operation_count %}
+            <p>{{ 'Все доступные модули уже на месте. Слоты отсутствующих модулей пусты.' if missing_details else 'Расстановка уже совпадает с сохранённой.' }}</p>
+        {% elif can_apply and not dry_run %}
+            <form class="mo-transfer-action" method="post" action="{{ transfer_path }}/apply">
+                <input type="hidden" name="csrf" value="{{ game_csrf }}"><input type="hidden" name="plan" value="{{ plan.id }}">
+                <button type="submit" name="confirm" value="1">{{ 'Продолжить установку' if resume_preview else ('Установить доступные модули' if missing_details else 'Установить модули') }}</button>
+            </form>
+        {% else %}<p class="mo-transfer-note">Для этого аккаунта доступен предпросмотр.</p>{% endif %}
+    {% endif %}
+    {% if restore_moves and transfer is defined and plan.state == 'ready' %}
+    <details class="mo-transfer-details">
+        <summary>Порядок операций · {{ operation_count }}</summary>
+        <ol>{% for move in restore_moves %}
+            <li><details><summary>{{ move.name }}{% if move.remove %} — снять {{ move.remove|length }}{% endif %}{% if move.equip %} — надеть {{ move.equip|length }}{% endif %}{% if move.donor %} · донор{% endif %}</summary>
+                <ul>{% for mod in move.remove %}<li>Снять · {{ mod }}</li>{% endfor %}{% for mod in move.equip %}<li>Надеть · {{ mod }}</li>{% endfor %}</ul>
+            </details></li>
+        {% endfor %}</ol>
+    </details>
+    {% endif %}
+    {% if saved_preset_id %}<a href="/mod-loadouts?plan={{ saved_preset_id }}">К подборке</a>{% endif %}
+</section>
+{% elif plan and plan.state == 'complete' %}<p role="status">{{ plan.message }}</p>
 {% endif %}
 {% if not loadouts_page %}
 <div class="panel" id="mo-settings">
-    <details class="mo-settings-fold" {% if results is none %}open{% endif %}><summary>Параметры подбора</summary>
+    <details class="mo-settings-fold" {% if results is none or (connection_action == 'login' and game_connected) %}open{% endif %}><summary>Параметры подбора</summary>
     {% if accounts|length > 1 %}
     <form method="{{ 'post' if user.account_switch_csrf else 'get' }}" action="{{ '/me/account' if user.account_switch_csrf else '/mod-optimizer' }}">
         {% if user.account_switch_csrf %}
@@ -99,7 +222,7 @@
     {% else %}<p>{{ self_player_name }} · {{ self_ally_code or 'Сначала зарегистрируйте аккаунт' }}</p>{% endif %}
     <form id="mo-run" method="post" action="/mod-optimizer" enctype="multipart/form-data">
         {% if user.bot_profile == 'prod' %}<input type="hidden" name="engine" value="browser">
-        {% else %}<label>Вычислитель<select name="engine"><option value="server">Сервер</option><option value="browser">Браузер</option></select></label>{% endif %}
+        {% else %}<label>Вычислитель<select name="engine"><option value="server">Сервер</option><option value="browser" {% if optimizer_engine == 'browser' %}selected{% endif %}>Браузер</option></select></label>{% endif %}
         <input type="hidden" name="csrf" value="{{ game_csrf }}">
         <input type="hidden" name="ally_code" value="{{ self_ally_code or '' }}">
         {% macro order_pair(first='', second='') %}
@@ -146,8 +269,13 @@
         <label class="checkbox"><input type="checkbox" name="dry_run" value="1" {% if dry_run|default(true) or not can_apply %}checked{% endif %} {% if not can_apply %}disabled{% endif %}>Dry run — без перестановки модулей в игре</label>
         {% if not can_apply %}<p class="muted">Игрокам доступен только просмотр результата. Применение в игре отключено.</p>{% endif %}
         {% if connection_action == 'login' and game_connected %}
-        <p>{{ login_warning }}</p>
-        <p><button type="submit" name="source" value="reconnect">Переподключить и запустить расчёт</button></p>
+        {% if results is none %}
+        {% for threshold_id, value in (thresholds|default({})).items() %}
+        <input type="hidden" name="threshold_{{ threshold_id }}" value="{{ value }}">
+        {% endfor %}
+        {% endif %}
+        <p class="error">Игровая сессия завершилась. {{ login_warning }}</p>
+        <p><button id="mo-reconnect" type="submit" name="source" value="reconnect">Войти заново и запустить подбор</button></p>
         {% elif connection_action == 'link' or not game_connected %}
         {% if self_ally_code %}<p class="error" role="alert">Для подбора модулей из игры требуется привязка EA.</p><p><a class="btn btn-primary" href="/player/{{ self_ally_code }}#ea-connection">Привязать EA в профиле</a></p>{% endif %}
         {% else %}
@@ -161,116 +289,177 @@
         </details>
     </form>
 </details></div>
-{% else %}
-<div class="panel">
+{% if connection_action == 'login' and game_connected %}
+<dialog id="mo-reconnect-dialog" class="confirm-dialog" aria-labelledby="mo-reconnect-title" aria-describedby="mo-reconnect-message">
+    <h3 id="mo-reconnect-title">Нужно войти в игру заново</h3>
+    <div id="mo-reconnect-message">
+        <p>Игровая сессия завершилась. После входа подбор запустится с выбранными параметрами.</p>
+        <p>{{ login_warning }}</p>
+    </div>
+    <div class="dialog-actions">
+        <button type="button" class="button-secondary" data-reconnect-cancel autofocus>К настройкам</button>
+        <button type="submit" form="mo-run" name="source" value="reconnect">Войти заново и запустить подбор</button>
+    </div>
+</dialog>
+<script>
+{
+    const dialog = document.getElementById('mo-reconnect-dialog');
+    const trigger = document.getElementById('mo-reconnect');
+    if (typeof dialog.showModal === 'function') {
+        dialog.querySelector('[data-reconnect-cancel]').addEventListener('click', () => dialog.close());
+        dialog.addEventListener('close', () => {
+            trigger.closest('details').open = true;
+            trigger.focus();
+        });
+        trigger.addEventListener('click', event => {
+            event.preventDefault();
+            dialog.showModal();
+        });
+        dialog.showModal();
+    }
+}
+</script>
+{% endif %}
+{% elif not preset_restore %}
+<div class="mo-library-account">
     {% if accounts|length > 1 %}
-    <form method="{{ 'post' if user.account_switch_csrf else 'get' }}" action="{{ '/me/account' if user.account_switch_csrf else '/mod-loadouts' }}">
+    <form class="mo-library-switch" method="{{ 'post' if user.account_switch_csrf else 'get' }}" action="{{ '/me/account' if user.account_switch_csrf else '/mod-loadouts' }}">
         {% if user.account_switch_csrf %}
         <input type="hidden" name="csrf" value="{{ user.account_switch_csrf }}">
-        <input type="hidden" name="return_to" value="/mod-loadouts">
+        <input type="hidden" name="return_to" value="{{ '/mod-loadouts?create=1' if loadout_create else '/mod-loadouts' }}">
+        {% elif loadout_create %}
+        <input type="hidden" name="create" value="1">
         {% endif %}
         <label>Аккаунт
         <select name="ally_code" onchange="this.form.submit()">{% for code, name in accounts %}<option value="{{ code }}" {% if code == self_ally_code|string %}selected{% endif %}>{{ name }} · {{ code }}</option>{% endfor %}</select>
     </label><noscript><button>Выбрать</button></noscript></form>
-    {% elif self_ally_code %}<p>{{ self_player_name }} · {{ self_ally_code }}</p>
+    {% elif self_ally_code %}<p><strong>{{ self_player_name }}</strong> <span class="muted">{{ self_ally_code }}</span></p>
     {% else %}<p>Сначала зарегистрируйте игровой аккаунт.</p>{% endif %}
-    {% if alt_added %}<p role="status">Альт «{{ alt_added }}» добавлен.</p>{% endif %}
+    {% if not loadout_create %}
     <details{% if alt_error %} open{% endif %}>
-        <summary>Добавить альт-аккаунт</summary>
+        <summary>Добавить альта</summary>
         {% if alt_error %}<p class="error" role="alert">{{ alt_error }}</p>{% endif %}
         <form method="post" action="/mod-loadouts/alt">
             <input type="hidden" name="csrf" value="{{ game_csrf }}">
             <label>Код союзника альта
-                <input name="ally_code" pattern="[0-9]{9}" maxlength="9" inputmode="numeric" required>
+                <input type="text" name="ally_code" pattern="[0-9]{9}" maxlength="9" inputmode="numeric" required>
             </label>
             <button type="submit">Добавить</button>
         </form>
     </details>
+    {% endif %}
 </div>
-{% if self_ally_code %}
-<div class="panel"><h2>Сохранённые подборки</h2>
-    {% if saved_items %}<ul>{% for item in saved_items %}
-        <li><a href="/mod-loadouts?plan={{ item.id }}#mo-saved">{{ item.name or ('Baseline' if item.kind == 'baseline' else 'Подбор') }}</a>
-            {% if item.scope == 'all' %} · Весь ростер{% elif item.scope == 'selected' %} · Выборка{% endif %}
-            {% if item.unit_count is not none %} · Персонажей: {{ item.unit_count }}{% endif %}
-            · <time data-saved-at="{{ item.created }}"></time></li>
-    {% endfor %}</ul>{% else %}<p>Сохранённых подборок пока нет.</p>{% endif %}
-</div>
-<div class="panel" id="mo-presets"><details {% if not saved_items or baseline_notice or baseline_retry %}open{% endif %}><summary>Новая подборка из игры</summary>
-    {% if game_connected %}<form method="post" action="/mod-loadouts/baseline">
+{% if alt_added %}<p role="status">Альт «{{ alt_added }}» добавлен.</p>{% endif %}
+{% if loadout_notice %}<p class="mo-library-notice" role="status">{{ loadout_notice }}</p>{% endif %}
+{% if loadout_create and self_ally_code %}
+<section class="panel mo-library-create" id="mo-presets" aria-label="Создание подборки">
+    {% if game_connected %}
+    <p>Сохраните текущую расстановку модулей из игры.</p>
+    <form method="post" action="/mod-loadouts/baseline">
         <input type="hidden" name="csrf" value="{{ game_csrf }}">
         <input type="hidden" name="ally_code" value="{{ self_ally_code }}">
-        <label>Название раскладки <input name="name" maxlength="80" value="{{ baseline_name|default('') }}" placeholder="Например, Рейд или Обычная"></label>
+        <label>Название <input type="text" name="name" maxlength="80" value="{{ baseline_name|default('') }}" placeholder="Например, Рейд"></label>
+        {% if baseline_error %}<p class="error" role="alert">{{ baseline_error }}</p>{% endif %}
         {% if baseline_notice %}<p role="status">{{ baseline_notice }}</p>{% endif %}
         {{ preset_picker(characters, baseline_counts|default(none), baseline_characters|default(()), baseline_scope|default('all')) }}
         {% if baseline_retry %}
         <p class="error" role="alert">Игровая сессия завершилась. {{ login_warning }}</p>
         <input type="hidden" name="action" value="{{ baseline_action }}">
-        <button name="reconnect" value="true" {% if baseline_action == 'save' %}data-preset-submit{% endif %}>{% if baseline_action == 'refresh' %}Войти заново и обновить список{% else %}Войти заново и сохранить раскладку{% endif %}</button>
+        <button name="reconnect" value="true" {% if baseline_action == 'save' %}data-preset-submit{% endif %}>{{ 'Войти заново и обновить список' if baseline_action == 'refresh' else 'Войти заново и сохранить подборку' }}</button>
         {% else %}
         <div class="mo-preset-controls">
-            <button name="action" value="save" data-preset-submit>Сохранить новую раскладку из игры</button>
+            <button name="action" value="save" data-preset-submit>Сохранить подборку</button>
             <button name="action" value="refresh" class="button-secondary">Обновить список из игры</button>
         </div>
         {% endif %}
-    </form>{% else %}
-    <p>Для сохранения раскладки подключите аккаунт EA.</p>
-    <p><a href="{{ link_path }}">Подключить EA</a></p>
-    {% endif %}
-    </details>
-</div>
-{% endif %}
-{% if plan and plan.state == 'saved' and (baseline is defined or game_source) %}
-{% if game_connected %}
-<form class="panel" id="mo-saved" method="post" action="/mod-loadouts/restore">
-    <h2>Восстановить раскладку{% if preset_name %} · {{ preset_name }}{% endif %}</h2>
-    <input type="hidden" name="csrf" value="{{ game_csrf }}"><input type="hidden" name="plan" value="{{ plan.id }}">
-    {% if baseline_targets %}{{ preset_picker(baseline_targets, baseline_saved_counts, restore_characters|default(()), restore_scope|default('all'), 'Выбрать из раскладки') }}{% endif %}
-    {% if restore_retry %}
-    <p class="error" role="alert">Игровая сессия завершилась. {{ login_warning }}</p>
-    <button name="reconnect" value="true" data-preset-submit>Войти заново и проверить перестановки</button>
+    </form>
     {% else %}
-    <button data-preset-submit>Посмотреть, что нужно переодеть</button>
+    <p>Подключите EA, чтобы загрузить модули из игры.</p>
+    <a class="button" href="{{ link_path }}">Подключить EA</a>
     {% endif %}
-</form>
-{% else %}
-<div class="panel" id="mo-saved"><p role="alert">Для восстановления раскладки заново подключите EA.</p>
-    <a href="/player/{{ self_ally_code }}#ea-connection">Подключить EA в профиле</a></div>
-{% endif %}
+</section>
+{% elif self_ally_code and saved_items %}
+<div class="mo-library-layout">
+<section class="panel mo-library-list" aria-labelledby="mo-library-list-title">
+    <h2 id="mo-library-list-title">Мои подборки</h2>
+    <ul>{% for item in saved_items %}
+        <li>
+            <a href="/mod-loadouts?plan={{ item.id }}"{% if plan and plan.id == item.id %} aria-current="true"{% endif %}>
+                <strong>{{ item.name or ('Модули из игры' if item.kind == 'baseline' else 'Результат подбора') }}</strong>
+                <span class="mo-library-meta">
+                    <span>{% if item.scope == 'all' %}Весь состав{% elif item.unit_count is not none %}Персонажей: {{ item.unit_count }}{% else %}Из оптимизатора{% endif %}</span>
+                    <time data-saved-at="{{ item.created }}"></time>
+                </span>
+            </a>
+        </li>
+    {% endfor %}</ul>
+</section>
+<div class="mo-library-detail">
+{% if plan and plan.state == 'saved' %}
+<section class="panel mo-transfer" id="mo-loadout-actions">
+    <h2>{{ preset_name or 'Выбранная подборка' }}</h2>
+    {% if baseline is defined or game_source %}
+        {% if game_connected %}
+        <form id="mo-saved" method="post" action="/mod-loadouts/restore">
+            <input type="hidden" name="csrf" value="{{ game_csrf }}"><input type="hidden" name="plan" value="{{ plan.id }}">
+            {% if baseline_targets %}{{ preset_picker(baseline_targets, baseline_saved_counts, restore_characters|default(()), restore_scope|default('all'), 'Вся подборка') }}{% endif %}
+            {% if restore_retry %}
+            <p class="error" role="alert">Игровая сессия завершилась. {{ login_warning }}</p>
+            <button name="reconnect" value="true" data-preset-submit>Войти заново и проверить переносы</button>
+            {% else %}
+            <button type="submit" data-preset-submit>Показать, что изменится</button>
+            {% endif %}
+        </form>
+        {% else %}
+        <div id="mo-saved"><p>Подключите EA, чтобы проверить переносы.</p>
+            <a href="/player/{{ self_ally_code }}#ea-connection">Подключить EA в профиле</a></div>
+        {% endif %}
+    {% endif %}
+    <details class="mo-transfer-details"{% if loadout_update_error or loadout_reconnect %} open{% endif %}>
+    <summary>Управление подборкой</summary>
+    {% if loadout_update_error %}<p class="error" role="alert">{{ loadout_update_error }}</p>{% endif %}
+    <p class="mo-transfer-note">{{ 'Обновление сохранит модули всего текущего состава.' if preset_scope == 'all' else 'Обновление сохранит текущие модули тех же персонажей.' }}</p>
+    <div class="mo-preset-controls">
+        {% if game_connected or loadout_reconnect %}
+        <form method="post" action="/mod-loadouts/update">
+            <input type="hidden" name="csrf" value="{{ game_csrf }}">
+            <input type="hidden" name="plan" value="{{ plan.id }}">
+            {% if loadout_reconnect %}<p class="muted">{{ login_warning }}</p>{% endif %}
+            <button class="button-secondary" type="submit"{% if loadout_reconnect %} name="reconnect" value="true"{% endif %}>{{ 'Войти заново и обновить' if loadout_reconnect else 'Обновить из игры' }}</button>
+        </form>
+        {% else %}<a class="button button-secondary" href="{{ link_path }}">Подключить EA для обновления</a>{% endif %}
+        <form method="post" action="/mod-loadouts/delete" onsubmit="return confirm('Удалить сохранённую подборку?')">
+            <input type="hidden" name="csrf" value="{{ game_csrf }}">
+            <input type="hidden" name="plan" value="{{ plan.id }}">
+            <button class="button-danger" type="submit">Удалить подборку</button>
+        </form>
+    </div>
+    </details>
+</section>
 {% endif %}
 {% if baseline is defined %}
-<div class="panel"><h2>{{ preset_name or 'Baseline' }} · {{ baseline|length }} модулей</h2>
+<details class="panel mo-transfer-details"><summary>Состав подборки · Модулей: {{ baseline|length }}</summary>
     {% for key, name in baseline_targets + ([('', 'Свободный склад')] if '' in baseline_groups else []) %}
     <details><summary>{{ name }} · {{ baseline_groups[key]|length }}</summary>
         {% if baseline_groups[key] %}<ul>{% for mod in baseline_groups[key] %}<li>{{ mod.summary }}{% if mod.locked %} · 🔒{% endif %}</li>{% endfor %}</ul>
         {% else %}<p>Пустые слоты.</p>{% endif %}
     </details>
     {% endfor %}
+</details>
+{% endif %}
+{% if not plan %}
+<section class="mo-library-placeholder"><h2>Выберите подборку</h2><p>Откройте её, чтобы посмотреть состав или вернуть модули в игре.</p></section>
+{% endif %}
 </div>
-{% endif %}
-{% if preset_restore %}
-<div class="panel" id="mo-restore">
-    <h2>Переодевание{% if preset_name %} · {{ preset_name }}{% endif %}</h2>
-    <p><a href="/mod-loadouts?plan={{ saved_preset_id }}#mo-saved">К сохранённой раскладке</a></p>
-    {% if restore_moves %}
-    <ul>{% for move in restore_moves %}
-        <li><details><summary>{{ move.name }} — {{ 'снять' if move.remove else 'надеть' }} {{ move.mods|length }}{% if move.donor %} · донор вне выборки{% endif %}</summary>
-            <ul>{% for mod in move.mods %}<li>{{ mod }}</li>{% endfor %}</ul>
-        </details></li>
-    {% endfor %}</ul>
-    {% if plan.state == 'ready' and can_apply and not dry_run and not plan.expired %}
-    <form method="post" action="/mod-loadouts/apply">
-        <input type="hidden" name="csrf" value="{{ game_csrf }}"><input type="hidden" name="plan" value="{{ plan.id }}">
-        <p>Снятие и перенос модулей могут стоить игровых кредитов.</p>
-        <button name="confirm" value="1">Переодеть модули в игре</button>
-    </form>
-    {% elif dry_run %}<p>Для этого аккаунта доступен предпросмотр.</p>
-    {% elif plan.expired and plan.state == 'ready' %}<p>Предпросмотр устарел. Откройте пресет и проверьте перестановки заново.</p>{% endif %}
-    {% else %}<p>Текущая раскладка уже совпадает с пресетом.</p>{% endif %}
 </div>
+{% elif self_ally_code %}
+<section class="panel mo-library-placeholder">
+    <h2>Подборок пока нет</h2>
+    <p>Сохраните текущие модули перед рейдом или другой перестановкой.</p>
+</section>
 {% endif %}
 {% endif %}
-{% if results is not none and not preset_restore %}
+{% if results is not none and not preset_restore and not resume_preview %}
 <div class="panel" id="{{ 'mo-saved' if loadouts_page and not game_source else 'mo-results' }}"><h2>Результат подбора{% if loadouts_page and preset_name %} · {{ preset_name }}{% endif %}</h2>
     {% if project is defined %}
     <p>{{ mods_total }} модулей · {{ player_name }} · обязательные цели выполнены у <strong>{{ results|selectattr('ok')|list|length }} из {{ results|length }}</strong> персонажей.</p>
@@ -286,13 +475,17 @@
         <label>Название пресета <input name="name" maxlength="80" placeholder="Например, AC-All"></label>
         <button>Сохранить подбор как пресет</button>
     </form>{% endif %}
+    {% if game_source and plan.state == 'ready' and transfer is defined %}
+        {{ transfer_check(transfer, operation_count) }}
+    {% endif %}
     {% if game_source and can_apply and not dry_run and plan.state == 'ready' %}
-        {% if plan.expired %}<p>План устарел. Запустите новый Dry run.</p>
+        {% if plan.expired or transfer is not defined or transfer.errors %}
+            {% if plan.expired %}<p>Предпросмотр устарел.</p>{% endif %}
+            {{ refresh_transfer('Обновить проверку') }}
         {% elif operation_count %}
         <form method="post" action="/mod-optimizer/apply">
             <input type="hidden" name="csrf" value="{{ game_csrf }}"><input type="hidden" name="plan" value="{{ plan.id }}">
             <label class="checkbox"><input type="checkbox" name="confirm" value="1" required>Применить показанные перестановки, включая снятие модулей с доноров</label>
-            <p class="muted">За снятие модулей игра списывает кредиты. При изменении инвентаря потребуется новый расчёт.</p>
             <p id="mo-changed" hidden>Параметры изменены. Запустите новый Dry run.</p>
             <button type="submit" id="mo-apply">Применить расстановку в игре</button>
         </form>
@@ -398,7 +591,8 @@
 document.querySelectorAll('[data-saved-at]').forEach(el => {
     const date = new Date(Number(el.dataset.savedAt) * 1000);
     el.dateTime = date.toISOString();
-    el.textContent = date.toLocaleString();
+    el.textContent = date.toLocaleDateString('ru-RU');
+    el.title = date.toLocaleString('ru-RU');
 });
 document.getElementById('mo-lock-search')?.addEventListener('input',e=>{
  const q=e.target.value.toLocaleLowerCase();document.querySelectorAll('[data-lock-name]').forEach(el=>el.hidden=!el.dataset.lockName.includes(q));
