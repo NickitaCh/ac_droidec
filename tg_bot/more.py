@@ -128,45 +128,71 @@ def find_button(text: str, query: str) -> list:
     return [[{"text": text, "switch_inline_query_current_chat": query}]]
 
 
-@command("unit", "Персонаж: статы, модули, зеты; прогноз и сравнение (как /юнит)", tier=TIER_REGISTERED, aliases=("юнит",))
+@command("unit", "Статы, прогноз и сравнение: /unit Рей, Бен Соло", tier=TIER_REGISTERED, aliases=("юнит",))
 async def cmd_unit(ctx: Ctx):
     guild_id = ctx.access["guild_id"]
     what, who = _split_player(ctx.args)
-    words, (refresh,) = _split_flags(what, REFRESH_WORDS)
+    words, (refresh,) = _split_flags(what.replace(",", " , "), REFRESH_WORDS)
     rest, levels = _parse_levels(words.split())
     query = " ".join(rest)
     if not query:
         await ctx.reply(
             "Укажите персонажа: <code>/unit Рей</code> — или нажмите «Найти» и начните вводить имя, бот подскажет.\n"
-            "Прогноз: <code>/unit Рей r7</code> (r — реликвия, g — гир, 7* — звёзды)\n"
+            "От 1 до 5 персонажей через запятую: <code>/unit Рей, Бен Соло | 123456789</code>. Корабли запрашиваются отдельно.\n"
+            "Прогноз: <code>/unit Рей r7</code> (r — реликвия, g — гир, 7* — звёзды). Уровни общие для всей подборки.\n"
             "Другой игрок: <code>/unit Рей | Ник</code>, код союзника или ответ на сообщение; "
             "сравнение — несколько через запятую: <code>/unit Рей | Ник, 123456789</code>",
             keyboard=find_button("🔎 Найти персонажа", "юнит "),
         )
         return
+    queries = [part.strip() for part in query.split(",")]
+    if len(queries) > 5 or not all(queries):
+        await ctx.reply("❌ Укажите от 1 до 5 имён персонажей через запятую, без пустых имён.")
+        return
     state = {"user_id": ctx.user["id"], "guild_id": guild_id, "who": who, "levels": levels, "refresh": refresh}
-    matches = _unit_matches(query)
-    if not matches:
-        await ctx.reply(f"Персонаж «{esc(query)}» не найден — попробуйте подсказки:",
-                        keyboard=find_button("🔎 Найти персонажа", f"юнит {query}"))
-        return
-    if len(matches) > 1:
-        token = new_session(state)
-        items = [(name, b) for b, name in matches]
-        more = f"\n…и ещё {len(matches) - CHOICES_MAX} — уточните." if len(matches) > CHOICES_MAX else ""
-        await ctx.reply(f"Какой персонаж?{more}", keyboard=_choice_keyboard("un", token, items))
-        return
-    await _unit_run(ctx, state, matches[0][0])
+    await _unit_select(ctx, state, queries, [])
+
+
+async def _unit_select(ctx: Ctx, state: dict, queries: list[str], selected: list[str], picked: str | None = None):
+    base_ids = list(selected)
+    for ordinal in range(len(base_ids), len(queries)):
+        query = queries[ordinal]
+        matches = _unit_matches(query)
+        if not matches:
+            if picked is not None:
+                await ctx.edit(f"Персонаж: <b>{esc(database.get_game_unit_name(picked) or picked)}</b>")
+            await ctx.reply(f"Персонаж «{esc(query)}» не найден — попробуйте подсказки:",
+                            keyboard=find_button("🔎 Найти персонажа", f"юнит {query}"))
+            return
+        if len(matches) > 1:
+            options = matches[:CHOICES_MAX]
+            token = new_session({**state, "unit_pick": (queries, base_ids, options)})
+            items = [(name, str(index)) for index, (_, name) in enumerate(options)]
+            more = f"\n…и ещё {len(matches) - CHOICES_MAX} — уточните." if len(matches) > CHOICES_MAX else ""
+            send = ctx.edit if picked is not None else ctx.reply
+            await send(f"Какой персонаж подходит для «{esc(query)}»?{more}",
+                       keyboard=_choice_keyboard("un", token, items))
+            return
+        base_ids.append(matches[0][0])
+    if picked is not None:
+        names = [database.get_game_unit_name(base_id) or base_id for base_id in base_ids]
+        label = "Персонаж" if len(base_ids) == 1 else "Персонажи"
+        await ctx.edit(f"{label}: <b>{esc(', '.join(names))}</b>")
+    await _unit_run(ctx, state, base_ids)
 
 
 @callback("un", tier=TIER_REGISTERED, command_name="unit")
 async def cb_unit(ctx: Ctx, payload: str):
-    token, _, base_id = payload.partition("|")
+    token, _, index = payload.partition("|")
     state = await session_for_callback(ctx, token)
-    if state is None:
+    if state is None or state.get("user_id") != ctx.user["id"] or "unit_pick" not in state:
         return
-    await ctx.edit(f"Персонаж: <b>{esc(database.get_game_unit_name(base_id) or base_id)}</b>")
-    await _unit_run(ctx, state, base_id)
+    queries, selected, options = state["unit_pick"]
+    if len(index) != 1 or index not in "0123456789" or int(index) >= len(options):
+        return
+    base_id = options[int(index)][0]
+    del state["unit_pick"]
+    await _unit_select(ctx, state, queries, [*selected, base_id], picked=base_id)
 
 
 @callback("uw", tier=TIER_REGISTERED, command_name="unit")
@@ -179,17 +205,24 @@ async def cb_unit_who(ctx: Ctx, payload: str):
     await _unit_card(ctx, state, state["base_id"], [code])
 
 
-async def _unit_run(ctx: Ctx, state: dict, base_id: str):
+async def _unit_run(ctx: Ctx, state: dict, base_ids: list[str]):
+    base_id = base_ids[0]
     lv = state["levels"]
-    is_ship = database.get_unit_types([base_id]).get(base_id) == "ship"
+    is_ship = "ship" in database.get_unit_types(base_ids).values()
+    if is_ship and len(base_ids) > 1:
+        await ctx.reply("❌ Запрашивайте корабль отдельно, без списка персонажей.")
+        return
     error = unit_forecast.validate(lv.get("stars"), None if is_ship else lv.get("gear"), None if is_ship else lv.get("relic"))
     if error:
         await ctx.reply(f"❌ {esc(error)}")
         return
-    state["base_id"] = base_id
+    state = {**state, "base_id": base_id, "base_ids": list(dict.fromkeys(base_ids))}
     token = new_session(state)
     codes = await _targets(ctx, state["guild_id"], state["who"], f"uw|{token}", allow_many=True)
     if not codes:
+        return
+    if len(base_ids) > 1 and len(codes) > UNIT_COMPARE_MAX:
+        await ctx.reply(f"❌ Для списка персонажей можно сравнить до {UNIT_COMPARE_MAX} игроков.")
         return
     if is_ship and len(codes) > 1:
         await ctx.reply("❌ Корабль — только для одного игрока: у кораблей нет модулей.")
@@ -204,7 +237,8 @@ async def _unit_card(ctx: Ctx, state: dict, base_id: str, codes: list[str]):
         return
     lv = state["levels"]
     stars, gear, relic = lv.get("stars"), lv.get("gear"), lv.get("relic")
-    if database.get_unit_types([base_id]).get(base_id) == "ship":
+    base_ids = state.get("base_ids", [base_id])
+    if len(base_ids) == 1 and database.get_unit_types([base_id]).get(base_id) == "ship":
         await _ship_forecast(ctx, stat_calc, codes[0], base_id, stars)
         return
     players, ages = await _card_players(ctx, codes, state["guild_id"], state["refresh"])
@@ -218,22 +252,26 @@ async def _unit_card(ctx: Ctx, state: dict, base_id: str, codes: list[str]):
     if any(v is not None for v in (stars, gear, relic)):
         suffix = level_label(stars, gear, relic)
         note_lines.append(f"🔮 <b>Прогноз на {esc(suffix)}</b> — уровень пересчитан, модули текущие. "
-                          f"Сейчас: {esc(current_levels_text(players, [base_id]))}")
+                          f"Сейчас: {esc(current_levels_text(players, base_ids))}")
         suffix = f"прогноз {suffix}"
         if len(players) == 1:
             players = [{**players[0], "name": f"{players[0].get('name') or '?'} (сейчас)"},
-                       projected_player(players[0], [base_id], stars, gear, relic, suffix)]
+                       projected_player(players[0], base_ids, stars, gear, relic, suffix)]
         else:
-            players = [projected_player(p, [base_id], stars, gear, relic, suffix) for p in players]
+            players = [projected_player(p, base_ids, stars, gear, relic, suffix) for p in players]
     oldest = max((a for a in ages if a is not None), default=None)
     note_lines.append(_note(toon_image.freshness_note(oldest)).replace("«обновить»", "добавьте «обновить»"))
     try:
-        png = await asyncio.to_thread(lambda: toon_image.render(toon.build(stat_calc, players, [base_id])))
+        png = await asyncio.to_thread(lambda: toon_image.render(toon.build(stat_calc, players, base_ids)))
     except Exception as e:
-        print(f"⚠️ [TG юнит] {base_id} {codes}: {e!r}")
+        print(f"⚠️ [TG юнит] {base_ids} {codes}: {e!r}")
         await ctx.reply("❌ Не удалось собрать карточку.")
         return
-    await ctx.reply_photo(png, "toon.png", caption="\n".join(note_lines),
+    caption = "\n".join(note_lines)
+    if len(base_ids) > 1 and len(caption.encode("utf-16-le")) > 2048:
+        await ctx.reply(note_lines[0])
+        caption = note_lines[-1]
+    await ctx.reply_photo(png, "toon.png", caption=caption,
                           keyboard=_unit_compare_keyboard(ctx, state, base_id, codes), replace=True)
 
 
