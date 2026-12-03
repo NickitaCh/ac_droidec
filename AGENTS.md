@@ -189,3 +189,9 @@ Because reports can be large, two conventions repeat across cogs: (1) chunk long
 
 ### Slash command and autocomplete conventions
 Multi-action features use a slash command group with `.sub_command(...)` rather than several flat top-level commands. `/тб_отчет` and `/тб_план` (2026-10-14) go further: ONE no-arg command that answers with an ephemeral panel — string selects (≤25 options each, one select per row, ≤5 rows) plus buttons, the result rendered into the same message (`TBReportPanel` in `cogs/guild_events.py`, `TBPlanPanel` + `SaveTBPlanModal` in `cogs/tb_order_image.py`). Panels time out after ~14 min (the interaction token lives 15) and die on restart — users just rerun the command. Prefer this pattern for new officer tools with several options. Autocomplete callbacks are module-level async functions (not cog methods) so they can be imported and reused across cogs — e.g. `autocomplete_players` is defined once in `cogs/violations.py` and imported into `tasks.py`, `datacron_requirements.py`, and `guild_events.py` for player selection.
+
+## Git handoff
+
+Before handing work back, run `git status --short --branch` and inspect the staged diff. Use a task branch and stage only explicit paths or hunks from the current task. Preserve existing, concurrent, and unrelated changes; keep secrets out of Git.
+
+Commit scoped, tested changes locally. If unfinished work needs preserving, make a separate local `WIP:` commit and tell the user what remains unverified. Report the commit, test results, and remaining changes. This rule does not authorize pushing, merging, or deploying.
